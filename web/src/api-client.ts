@@ -43,6 +43,12 @@ export interface StreamFrame {
   event: AgentEvent;
 }
 
+/** 桌面端事件帧：带会话归属，用于多会话路由 */
+export interface SessionEvent {
+  sessionId: string;
+  event: AgentEvent;
+}
+
 /** 应用配置信息 */
 export interface AppConfig {
   model: string;
@@ -152,7 +158,7 @@ export interface AgentClient {
   reloadMcp?(): Promise<void>; // 桌面端特有
 
   // ---- 事件订阅（桌面端特有，Web 端通过 EventSource） ----
-  onEvent?(callback: (event: AgentEvent) => void): () => void;
+  onEvent?(callback: (frame: SessionEvent) => void): () => void;
 
   // ---- 清理 ----
   destroy(): void;

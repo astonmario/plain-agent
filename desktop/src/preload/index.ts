@@ -4,13 +4,12 @@
  */
 
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AgentEvent } from '@plain-agent/domain';
-import type { DesktopAPI } from '../shared/desktop-api.js';
+import type { DesktopAPI, SessionEvent } from '../shared/desktop-api.js';
 
 const api: DesktopAPI = {
-  submit: (task, taskId) => ipcRenderer.invoke('agent:submit', task, taskId),
-  stop: (taskId) => ipcRenderer.invoke('agent:stop', taskId),
-  getRunningTasks: () => ipcRenderer.invoke('agent:getRunningTasks'),
+  submit: (sessionId, task, taskId) => ipcRenderer.invoke('agent:submit', sessionId, task, taskId),
+  stop: (sessionId, taskId) => ipcRenderer.invoke('agent:stop', sessionId, taskId),
+  getRunningTasks: (sessionId) => ipcRenderer.invoke('agent:getRunningTasks', sessionId),
   answerInteraction: (id, answers) => ipcRenderer.invoke('agent:answerInteraction', id, answers),
 
   getSessionId: () => ipcRenderer.invoke('agent:getSessionId'),
@@ -49,8 +48,8 @@ const api: DesktopAPI = {
   pickFolder: () => ipcRenderer.invoke('dialog:pickFolder'),
 
   onEvent: (callback) => {
-    const listener = (_e: Electron.IpcRendererEvent, event: AgentEvent) => {
-      callback(event);
+    const listener = (_e: Electron.IpcRendererEvent, frame: SessionEvent) => {
+      callback(frame);
     };
     ipcRenderer.on('agent:event', listener);
     return () => {

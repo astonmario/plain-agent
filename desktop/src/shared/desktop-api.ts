@@ -15,6 +15,12 @@ export interface HistoryUsageInfo {
   compressed?: boolean;
 }
 
+/** 带会话归属的事件帧：渲染进程据此把事件路由到对应对话 */
+export interface SessionEvent {
+  sessionId: string;
+  event: AgentEvent;
+}
+
 export interface AgentConfigInfo {
   model: string;
   baseUrl: string;
@@ -87,9 +93,9 @@ export interface McpToolInfo {
 
 export interface DesktopAPI {
   // 任务
-  submit(task: string, taskId?: string): Promise<string>;
-  stop(taskId?: string): Promise<void>;
-  getRunningTasks(): Promise<string[]>;
+  submit(sessionId: string, task: string, taskId?: string): Promise<string>;
+  stop(sessionId?: string, taskId?: string): Promise<void>;
+  getRunningTasks(sessionId?: string): Promise<string[]>;
   /** 回答 ask_question 工具的提问（唤醒挂起的 agent loop） */
   answerInteraction(id: string, answers: string[]): Promise<void>;
 
@@ -137,5 +143,5 @@ export interface DesktopAPI {
   pickFolder(): Promise<string | null>;
 
   // 事件订阅
-  onEvent(callback: (event: AgentEvent) => void): () => void;
+  onEvent(callback: (frame: SessionEvent) => void): () => void;
 }

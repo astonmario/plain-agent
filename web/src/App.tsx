@@ -3,7 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { AgentEvent, Session, ChatMessage, InteractionQuestion } from '@plain-agent/domain/types';
 import { formatUsageBadge } from '@plain-agent/domain/usage-format';
-import type { AgentClient, AppSettings, SkillDetail, SkillSummary, AppConfig, HistoryUsage, Workspace } from './api-client';
+import type { AgentClient, AppSettings, SkillDetail, SkillSummary, AppConfig, HistoryUsage, Workspace, SessionEvent } from './api-client';
 import { McpConfigModal } from './McpConfig';
 import { SkillDiscovery } from './SkillDiscovery';
 import { THEMES, applyTheme, getStoredTheme, type ThemeId } from './theme';
@@ -225,15 +225,19 @@ function historyToUI(msg: ChatMessage): UIMessage | null {
 function App({ client }: AppProps) {
   const [messages, setMessages] = useState<UIMessage[]>([]);
   const [input, setInput] = useState('');
-  const [isRunning, setIsRunning] = useState(false);
+  /** 每个会话独立的运行状态；当前会话的 isRunning 由它派生 */
+  const [runningSessions, setRunningSessions] = useState<Set<string>>(new Set());
+  /** 每个会话独立的“等待首个 token”状态 */
+  const [thinkingSessions, setThinkingSessions] = useState<Set<string>>(new Set());
   /** 已点击停止、等待 stopped/task-end 事件返回 */
   const [stopping, setStopping] = useState(false);
-  /** 正在等待模型首个 token：瞬时状态，不写入消息列表 */
-  const [thinking, setThinking] = useState(false);
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [usage, setUsage] = useState<HistoryUsage | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState('');
+  const currentSessionIdRef = useRef('');
+  const isRunning = runningSessions.has(currentSessionId);
+  const thinking = thinkingSessions.has(currentSessionId);
   const [showSettings, setShowSettings] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
   const [showSkillDiscovery, setShowSkillDiscovery] = useState(false);
@@ -242,8 +246,9 @@ function App({ client }: AppProps) {
   const [settingsForm, setSettingsForm] = useState<AppSettings | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
-  /** ask_question 待回答的交互（agent 阻塞等答案，模态展示） */
-  const [interaction, setInteraction] = useState<{ id: string; questions: InteractionQuestion[] } | null>(null);
+  /** ask_question 待回答的交互（按会话隔离；agent 阻塞等答案） */
+  const [interactions, setInteractions] = useState<Map<string, { id: string; questions: InteractionQuestion[] }>>(new Map());
+  const interaction = interactions.get(currentSessionId) ?? null;
   const listRef = useRef<HTMLDivElement>(null);
   /** 当前正在流式输出的文本（在 ref 中累积，不放进 messages，避免高频 setState 竞争） */
   const streamRef = useRef<{ text: string; timestamp: number } | null>(null);
@@ -262,6 +267,44 @@ function App({ client }: AppProps) {
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
+
+  // 事件回调里用 ref 读取当前会话，避免闭包拿到旧值
+  useEffect(() => {
+    currentSessionIdRef.current = currentSessionId;
+  }, [currentSessionId]);
+
+  const markSessionRunning = useCallback((sessionId: string, value: boolean) => {
+    setRunningSessions((prev) => {
+      if (prev.has(sessionId) === value) return prev;
+      const next = new Set(prev);
+      if (value) next.add(sessionId);
+      else next.delete(sessionId);
+      return next;
+    });
+  }, []);
+
+  const markSessionThinking = useCallback((sessionId: string, value: boolean) => {
+    setThinkingSessions((prev) => {
+      if (prev.has(sessionId) === value) return prev;
+      const next = new Set(prev);
+      if (value) next.add(sessionId);
+      else next.delete(sessionId);
+      return next;
+    });
+  }, []);
+
+  const setSessionInteraction = useCallback((
+    sessionId: string,
+    value: { id: string; questions: InteractionQuestion[] } | null,
+  ) => {
+    setInteractions((prev) => {
+      if (!value && !prev.has(sessionId)) return prev;
+      const next = new Map(prev);
+      if (value) next.set(sessionId, value);
+      else next.delete(sessionId);
+      return next;
+    });
+  }, []);
 
   // 可选能力：客户端未实现对应接口时不显示入口（如 Web 端无技能发现/工作区）
   const supportsSkillDiscovery = Boolean(
@@ -304,10 +347,10 @@ function App({ client }: AppProps) {
 
   /** 切换到指定会话（加载历史消息） */
   const switchToSession = useCallback(async (sessionId: string) => {
+    currentSessionIdRef.current = sessionId;
     setCurrentSessionId(sessionId);
     setMessages([]);
-    setIsRunning(false);
-    setThinking(false);
+    setStopping(false);
     streamRef.current = null;
     toolGroupIdRef.current = null;
     await client.switchSession?.(sessionId);
@@ -323,11 +366,11 @@ function App({ client }: AppProps) {
   /** 新建会话并切换过去 */
   const createNewSession = useCallback(async () => {
     const session = await client.createSession('新会话');
+    currentSessionIdRef.current = session.sessionId;
     setCurrentSessionId(session.sessionId);
     setMessages([]);
     setUsage(null);
-    setIsRunning(false);
-    setThinking(false);
+    setStopping(false);
     streamRef.current = null;
     toolGroupIdRef.current = null;
     // 新会话绑定当前工作区
@@ -455,19 +498,52 @@ function App({ client }: AppProps) {
   /**
    * 将 agent 事件转换为 UI 消息
    */
-  const handleAgentEvent = useCallback((event: AgentEvent) => {
+  const handleAgentEvent = useCallback((frame: SessionEvent) => {
+    const { sessionId, event } = frame;
+    const isCurrent = sessionId === currentSessionIdRef.current;
+
+    // 运行/等待状态对所有会话都更新；其余 UI 事件只处理当前会话
+    switch (event.type) {
+      case 'task-start':
+        markSessionRunning(sessionId, true);
+        markSessionThinking(sessionId, false);
+        break;
+      case 'thinking':
+        markSessionThinking(sessionId, true);
+        break;
+      case 'user':
+      case 'text_delta':
+      case 'assistant':
+      case 'tool_start':
+      case 'tool_result':
+        markSessionThinking(sessionId, false);
+        break;
+      case 'error':
+      case 'done':
+      case 'stopped':
+      case 'task-end':
+        markSessionRunning(sessionId, false);
+        markSessionThinking(sessionId, false);
+        setSessionInteraction(sessionId, null);
+        break;
+    }
+
+    if (event.type === 'interaction') {
+      setSessionInteraction(sessionId, { id: event.id, questions: event.questions });
+    }
+
+    if (!isCurrent) return;
+
     switch (event.type) {
       case 'user':
         flushStreaming();
         closeToolGroup();
-        setThinking(false);
         appendMessage({ kind: 'user', text: event.message, timestamp: event.timestamp });
         break;
 
       case 'text_delta': {
         // 文本输出开始后，工具组收尾
         closeToolGroup();
-        setThinking(false);
         // 在 ref 中累积（事件处理器中写 ref 是安全的；
         // 不放进 setState updater，避免 React 重放/丢弃 updater 时 ref 与列表失配）
         if (!streamRef.current) {
@@ -481,21 +557,18 @@ function App({ client }: AppProps) {
       case 'assistant':
         // 流式文本固化进消息列表（无流式内容时兜底追加）
         closeToolGroup();
-        setThinking(false);
         if (!flushStreaming()) {
           appendMessage({ kind: 'assistant', text: event.message, timestamp: event.timestamp });
         }
         break;
 
       case 'thinking':
-        // 瞬时提示：回答/工具/结束事件都会清掉，不写入消息列表
-        setThinking(true);
+        // 状态已在上方统一标记
         break;
 
       case 'tool_start': {
         // 文本段落（如思考过程）在工具卡片前收尾
         flushStreaming();
-        setThinking(false);
         // 同一轮 loop 的多个工具调用聚合到一张卡片
         const gid = toolGroupIdRef.current;
         const item: ToolCallItem = {
@@ -594,20 +667,14 @@ function App({ client }: AppProps) {
           text: `错误: ${event.error.message}`,
           timestamp: event.timestamp,
         });
-        // 保险：出错即复位运行状态（正常路径依赖 submit 的 reject，这里兜底）
-        setIsRunning(false);
+        // 运行状态已在上方统一复位
         setStopping(false);
-        setThinking(false);
-        setInteraction(null);
         break;
 
       case 'done':
         flushStreaming();
         closeToolGroup();
-        setIsRunning(false);
         setStopping(false);
-        setThinking(false);
-        setInteraction(null);
         refreshUsage();
         break;
 
@@ -615,35 +682,26 @@ function App({ client }: AppProps) {
         flushStreaming();
         closeToolGroup();
         appendMessage({ kind: 'system', text: '任务已停止', timestamp: event.timestamp });
-        setIsRunning(false);
         setStopping(false);
-        setThinking(false);
-        setInteraction(null);
         break;
 
       case 'task-start':
-        setIsRunning(true);
-        setThinking(false);
+        // 运行状态已在上方统一标记
         break;
 
       case 'interaction':
-        // ask_question：弹出提问模态，阻塞等用户回答
-        setThinking(false);
-        setInteraction({ id: event.id, questions: event.questions });
+        // 交互已在上方按会话写入，切回该会话时会自动显示
         break;
 
       case 'task-end':
         flushStreaming();
         closeToolGroup();
-        setIsRunning(false);
         setStopping(false);
-        setThinking(false);
-        setInteraction(null);
         // 长任务以 task-end 收尾（不是 done），同样需要刷新用量
         refreshUsage();
         break;
     }
-  }, [refreshUsage, flushStreaming, closeToolGroup]);
+  }, [refreshUsage, flushStreaming, closeToolGroup, markSessionRunning, markSessionThinking, setSessionInteraction]);
 
   const appendMessage = (msg: Omit<UIMessage, 'id'> & { id?: string }) => {
     setMessages((prev) => [...prev, { ...msg, id: msg.id ?? nextId() }]);
@@ -651,18 +709,19 @@ function App({ client }: AppProps) {
 
   /** 提交任务文本（输入框和选项点击共用） */
   const submitTask = async (task: string) => {
+    const sessionId = currentSessionId;
     try {
       // 使用 submitTask 而不是 submit，传入 currentSessionId
-      const eventSource = client.submitTask(currentSessionId, task);
+      const eventSource = client.submitTask(sessionId, task);
 
-      eventSource.onmessage = (e) => {
+      eventSource.addEventListener('message', (e: MessageEvent) => {
         try {
-          const frame = JSON.parse(e.data);
-          handleAgentEvent(frame.event);
+          const frame = JSON.parse(e.data) as { event: AgentEvent; sessionId?: string };
+          handleAgentEvent({ sessionId: frame.sessionId ?? sessionId, event: frame.event });
         } catch (err) {
           console.error('Failed to parse SSE message:', err);
         }
-      };
+      });
 
       eventSource.onerror = () => {
         eventSource.close();
@@ -676,7 +735,7 @@ function App({ client }: AppProps) {
         text: `提交失败: ${error instanceof Error ? error.message : String(error)}`,
         timestamp: Date.now(),
       });
-      setIsRunning(false);
+      markSessionRunning(sessionId, false);
     }
   };
 
@@ -1009,12 +1068,12 @@ function App({ client }: AppProps) {
           questions={interaction.questions}
           onSubmit={(answers) => {
             void client.answerInteraction(interaction.id, answers);
-            setInteraction(null);
+            setSessionInteraction(currentSessionId, null);
           }}
           onSkip={() => {
             // 全部留空提交 → 工具侧 formatAnswers 记为 (no answer)，loop 继续
             void client.answerInteraction(interaction.id, interaction.questions.map(() => ''));
-            setInteraction(null);
+            setSessionInteraction(currentSessionId, null);
           }}
         />
       )}

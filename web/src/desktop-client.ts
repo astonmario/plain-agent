@@ -15,13 +15,15 @@ import type {
   RemoteSkillSummary,
   RemoteSkillDetail,
   SkillInstallResult,
+  SessionEvent,
 } from './api-client';
 import type { AgentEvent, Session, ChatMessage } from '@plain-agent/domain/types';
 
 /** 桌面端 IPC API（preload 暴露在 window.api 上；完整定义见 desktop/src/shared/desktop-api.ts） */
 interface DesktopAPI {
-  submit(task: string, taskId?: string): Promise<string>;
-  stop(taskId?: string): Promise<void>;
+  submit(sessionId: string, task: string, taskId?: string): Promise<string>;
+  stop(sessionId?: string, taskId?: string): Promise<void>;
+  getRunningTasks(sessionId?: string): Promise<string[]>;
   answerInteraction(id: string, answers: string[]): Promise<void>;
   getSessionId(): Promise<string>;
   listSessions(): Promise<Session[]>;
@@ -51,7 +53,7 @@ interface DesktopAPI {
   selectWorkspace(): Promise<Workspace | null>;
   clearWorkspace(): Promise<void>;
   pickFolder(): Promise<string | null>;
-  onEvent(callback: (event: AgentEvent) => void): () => void;
+  onEvent(callback: (frame: SessionEvent) => void): () => void;
 }
 
 export class DesktopClient implements AgentClient {
@@ -107,10 +109,10 @@ export class DesktopClient implements AgentClient {
 
   // ---- 任务执行 ----
 
-  submitTask(_sessionId: string, task: string): EventSource {
+  submitTask(sessionId: string, task: string): EventSource {
     const eventTarget = new EventTarget();
 
-    this.api.submit(task).catch((err) => {
+    this.api.submit(sessionId, task).catch((err) => {
       const errorEvent = new MessageEvent('message', {
         data: JSON.stringify({
           seq: 0,
@@ -127,8 +129,8 @@ export class DesktopClient implements AgentClient {
     return this.submitTask(sessionId, '');
   }
 
-  async stopTask(_sessionId: string): Promise<void> {
-    await this.api.stop();
+  async stopTask(sessionId: string): Promise<void> {
+    await this.api.stop(sessionId);
   }
 
   async compactHistory(_sessionId: string, quick?: boolean): Promise<void> {
@@ -246,7 +248,7 @@ export class DesktopClient implements AgentClient {
 
   // ---- 事件订阅 ----
 
-  onEvent(callback: (event: AgentEvent) => void): () => void {
+  onEvent(callback: (frame: SessionEvent) => void): () => void {
     return this.api.onEvent(callback);
   }
 

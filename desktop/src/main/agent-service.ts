@@ -30,7 +30,7 @@ import { resolve, join } from 'path';
 import { randomUUID } from 'crypto';
 import { app } from 'electron';
 import { SettingsStore } from './settings-store.js';
-import type { AppSettings, RemoteSkillSummary, RemoteSkillDetail as DesktopRemoteSkillDetail } from '../shared/desktop-api.js';
+import type { AppSettings, RemoteSkillSummary, RemoteSkillDetail as DesktopRemoteSkillDetail, SessionEvent } from '../shared/desktop-api.js';
 import * as yaml from 'js-yaml';
 
 /**
@@ -87,7 +87,9 @@ export class AgentService {
   private settings: AppSettings;
   private agents = new Map<string, PlainAgent>();
   private currentSessionId: string | null = null;
-  private onEventListeners = new Set<(event: AgentEvent) => void>();
+  private onEventListeners = new Set<(frame: SessionEvent) => void>();
+  /** 每个会话同一时刻只允许一个任务，避免共享 PlainAgent 上下文互相污染 */
+  private runningSessions = new Set<string>();
   private mcpTools: Tool[] = [];
   private mcpCleanup: (() => Promise<void>) | null = null;
   private userDataDir: string;
@@ -216,11 +218,13 @@ export class AgentService {
       },
     });
 
-    // 转发 agent 事件（隔离错误，防止单个监听器异常影响其他监听器）
+    // 转发 agent 事件（隔离错误，防止单个监听器异常影响其他监听器）；
+    // 事件必须带 sessionId，渲染进程才能按会话路由，避免多会话串台。
     agent.on('event', (event: AgentEvent) => {
+      const frame: SessionEvent = { sessionId, event };
       this.onEventListeners.forEach(listener => {
         try {
-          listener(event);
+          listener(frame);
         } catch (err) {
           console.error('[AgentService] Event listener error:', err);
         }
@@ -253,10 +257,10 @@ export class AgentService {
   }
 
   /**
-   * 订阅 agent 事件
+   * 订阅 agent 事件（带 sessionId 的帧）
    * @returns 取消订阅函数
    */
-  onEvent(listener: (event: AgentEvent) => void): () => void {
+  onEvent(listener: (frame: SessionEvent) => void): () => void {
     this.onEventListeners.add(listener);
     return () => this.onEventListeners.delete(listener);
   }
@@ -346,14 +350,23 @@ export class AgentService {
 
   // ============ 任务操作（委托给当前会话）============
 
-  /** 提交任务 */
-  async submit(task: string, taskId?: string): Promise<string> {
-    const agent = this.getCurrentAgent();
-    // 首次对话后用第一个问题自动命名会话（fire-and-forget）
-    this.maybeAutoRenameSession(agent.getSessionId(), task);
-    return this.taskOrchestrator.run(agent.getSessionId(), task, taskId, agent, {
-      verification: this.buildVerificationPolicy(),
-    });
+  /** 提交任务（按 session 隔离；同一会话串行，不同会话可并行） */
+  async submit(sessionId: string, task: string, taskId?: string): Promise<string> {
+    if (this.runningSessions.has(sessionId)) {
+      throw new Error('该会话已有任务在运行，请等待完成或先停止');
+    }
+    const agent = this.agents.get(sessionId) ?? this.createAgent(sessionId);
+
+    this.runningSessions.add(sessionId);
+    try {
+      // 首次对话后用第一个问题自动命名会话（fire-and-forget）
+      this.maybeAutoRenameSession(sessionId, task);
+      return await this.taskOrchestrator.run(sessionId, task, taskId, agent, {
+        verification: this.buildVerificationPolicy(),
+      });
+    } finally {
+      this.runningSessions.delete(sessionId);
+    }
   }
 
   /** settings.verification -> 任务验证策略；关闭或缺命令时返回 undefined */
@@ -393,21 +406,32 @@ export class AgentService {
 
   /**
    * 停止任务。
-   * - 传 taskId：只停该任务；
-   * - 不传：停止所有会话中正在运行的任务（UI 的全局停止按钮）。
+   * - 传 sessionId：只停该会话；
+   * - 再传 taskId：只停该任务；
+   * - 都不传：停止所有会话中正在运行的任务（应用退出兜底）。
    *
    * 两路都做：orchestrator.cancel 负责落库为 cancelled 并发事件，
    * agent.stop 直接 abort，避免任务没进 orchestrator 时停不下来。
    */
-  stop(taskId?: string): void {
-    const agents = [...this.agents.values()];
+  stop(sessionId?: string, taskId?: string): void {
+    if (sessionId) {
+      const agent = this.agents.get(sessionId);
+      if (!agent) return;
 
-    if (taskId) {
-      void this.taskOrchestrator.cancel(taskId);
-      for (const agent of agents) agent.stop(taskId);
+      if (taskId) {
+        void this.taskOrchestrator.cancel(taskId);
+      } else {
+        void this.taskOrchestrator.cancelSession(sessionId);
+      }
+      if (taskId) {
+        agent.stop(taskId);
+      } else {
+        agent.stop();
+      }
       return;
     }
 
+    const agents = [...this.agents.values()];
     const running = new Set<string>();
     for (const agent of agents) {
       for (const id of agent.getRunningTasks()) running.add(id);
@@ -419,8 +443,11 @@ export class AgentService {
     for (const agent of agents) agent.stop();
   }
 
-  /** 获取运行中的任务 ID */
-  getRunningTasks(): string[] {
+  /** 获取运行中的任务 ID（传 sessionId 则只查该会话） */
+  getRunningTasks(sessionId?: string): string[] {
+    if (sessionId) {
+      return this.agents.get(sessionId)?.getRunningTasks() ?? [];
+    }
     return this.getCurrentAgent().getRunningTasks();
   }
 

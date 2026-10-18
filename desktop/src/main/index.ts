@@ -74,16 +74,16 @@ function registerIpcHandlers(): void {
   if (!agentService) return;
 
   // 任务相关
-  ipcMain.handle('agent:submit', async (_e, task: string, taskId?: string) => {
-    return agentService!.submit(task, taskId);
+  ipcMain.handle('agent:submit', async (_e, sessionId: string, task: string, taskId?: string) => {
+    return agentService!.submit(sessionId, task, taskId);
   });
 
-  ipcMain.handle('agent:stop', (_e, taskId?: string) => {
-    agentService!.stop(taskId);
+  ipcMain.handle('agent:stop', (_e, sessionId?: string, taskId?: string) => {
+    agentService!.stop(sessionId, taskId);
   });
 
-  ipcMain.handle('agent:getRunningTasks', () => {
-    return agentService!.getRunningTasks();
+  ipcMain.handle('agent:getRunningTasks', (_e, sessionId?: string) => {
+    return agentService!.getRunningTasks(sessionId);
   });
 
   // ask_question 回答：直接调 domain 的 pending 注册表（进程级单例，与 agent 实例共享）
@@ -237,10 +237,10 @@ function registerIpcHandlers(): void {
     agentService!.clearWorkspace();
   });
 
-  // 事件转发：将 agent 事件推送到渲染进程
-  agentService.onEvent((event) => {
+  // 事件转发：将 agent 事件（带 sessionId）推送到渲染进程
+  agentService.onEvent((frame) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('agent:event', event);
+      mainWindow.webContents.send('agent:event', frame);
     }
   });
 }

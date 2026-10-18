@@ -145,6 +145,7 @@ export class SubagentRuntime extends EventEmitter implements ISubagentRuntime {
    * The task ID is retained so parent links and event history remain stable.
    */
   async recoverPending(parentRunId: string): Promise<string[]> {
+    // 仅重建已回到 queued 状态的子任务；沿用原 task id 保留父子关系和事件历史。
     await this.config.taskStore.recoverExpiredTasks();
     const tasks = await this.config.taskStore.listTasks({
       parentId: parentRunId,
@@ -191,7 +192,7 @@ export class SubagentRuntime extends EventEmitter implements ISubagentRuntime {
         const outcome = await Promise.race([run.promise, timeoutPromise]);
         if (outcome !== 'timeout') return outcome;
 
-        // A timeout is an observation result only. The task keeps its lease and runs.
+        // wait 超时只表示调用方停止等待，不取消子任务；任务仍持有租约并在后台继续运行。
         return {
           runId,
           status: 'timeout',
@@ -433,6 +434,7 @@ export class SubagentRuntime extends EventEmitter implements ISubagentRuntime {
       };
       let output: string;
       if (typeof durableAgent.runTurn === 'function' && typeof durableAgent.resume === 'function') {
+        // 子任务也以有界 turn 推进，暂停时沿用 task checkpoint，最终结果再写回父任务可观察的持久记录。
         let turn = task.checkpointId
           ? await durableAgent.resume(run.runId, task.checkpointId)
           : await durableAgent.runTurn(run.runId, run.request.task, {

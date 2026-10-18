@@ -15,18 +15,23 @@ import {
 import { runVerificationCheck, type VerificationCheckRunner } from './verification-runner';
 
 export interface TaskOrchestratorConfig {
+  /** 任务、租约、事件和验证记录的持久化接口；调度器不直接依赖具体数据库。 */
   taskStore: TaskStore;
+  /** 可选的会话存储，用于创建 Agent 会话；任务状态本身仍由 taskStore 管理。 */
   sessionStorage?: SessionStorage;
+  /** 当前进程的 worker 身份，参与 claim、续租和完成操作的所有权校验。 */
   workerId?: string;
+  /** 单个任务最多允许的执行 attempt 数，超过后转为 failed。 */
   maxAttempts?: number;
+  /** 执行期间续租的间隔，通常应显著短于 TaskStore 的租约时长。 */
   leaseRenewIntervalMs?: number;
-  /** Maximum ReAct iterations executed in one durable turn. */
+  /** 单个可恢复 turn 内最多执行的 ReAct 轮数；较小的分段便于 checkpoint 和续租。 */
   turnMaxIterations?: number;
-  /** Root directory for verification commands; defaults to process.cwd(). */
+  /** 验证命令的默认工作目录；也可用函数在每次验证时动态取得。 */
   workspaceRoot?: string | (() => string);
-  /** Root directory for verification logs; defaults to ~/.plain-agent/tasks. */
+  /** 验证输出日志根目录；默认写入 ~/.plain-agent/tasks。 */
   verificationLogRoot?: string;
-  /** Injectable check runner (tests / custom hosts); defaults to the built-in runner. */
+  /** 可注入的检查执行器，供宿主定制或测试替身使用；缺省为内置执行器。 */
   verificationRunner?: VerificationCheckRunner;
   createAgent: (sessionId: string) => PlainAgent;
   prepareAgent?: (agent: PlainAgent, sessionId: string, taskId: string) => Promise<void>;
@@ -38,9 +43,13 @@ export interface TaskRunOptions {
 }
 
 export interface TaskRecoveryResult {
+  /** 本次从存储层回收的过期租约数量。 */
   expired: number;
+  /** 恢复分支正常返回的任务数，包含因仍有有效租约而暂缓的任务。 */
   started: number;
+  /** 恢复过程中抛错的任务数。 */
   failed: number;
+  /** 因等待外部唤醒/子任务边界而被阻塞的任务数。 */
   blocked: number;
 }
 
@@ -63,16 +72,30 @@ const PERSISTED_AGENT_EVENTS = new Set<AgentEvent['type']>([
   'subagent-completed',
 ]);
 
+/**
+ * 协调持久化任务与 PlainAgent 的执行器：TaskStore 保存权威状态，本类字段只跟踪当前进程中的活动工作。
+ * 同一个 taskId 在 active 中至多对应一个执行 Promise；Agent 与租约定时器分别由对应 Map 管理和清理。
+ */
 export class TaskOrchestrator extends EventEmitter {
+  /** 本进程的稳定身份；所有持久化写入都用它确认 worker 所有权。 */
   private readonly workerId: string;
+  /** 新建任务默认可领取的最大 attempt 数。 */
   private readonly maxAttempts: number;
+  /** 当前执行 attempt 的续租定时器间隔。 */
   private readonly leaseRenewIntervalMs: number;
+  /** 每个 Agent turn 的迭代预算，暂停后仍可在同一 attempt 中继续。 */
   private readonly turnMaxIterations: number;
+  /** 当前进程中每个 taskId 对应的执行 Promise；用于合并重复 run/resume 请求。 */
   private readonly active = new Map<string, Promise<string>>();
+  /** 当前正在执行任务的 Agent 实例，cancel 时通过它中断工具/模型调用。 */
   private readonly activeAgents = new Map<string, PlainAgent>();
+  /** 本地缓存 taskId -> attempt，用于区分当前执行批次并防止旧批次清理新批次状态。 */
   private readonly activeAttempts = new Map<string, number>();
+  /** 正在运行验证的取消控制器；租约丢失或 cancel 时会 abort 检查命令。 */
   private readonly activeVerifications = new Map<string, AbortController>();
+  /** taskId -> 续租 interval；执行结束、失败或 shutdown 时必须清理。 */
   private readonly renewTimers = new Map<string, ReturnType<typeof setInterval>>();
+  /** 指向最近租约到期时间的单次定时器，触发后扫描并恢复可接管任务。 */
   private recoveryTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly config: TaskOrchestratorConfig) {
@@ -139,8 +162,10 @@ export class TaskOrchestrator extends EventEmitter {
     const current = this.active.get(task.id);
     if (current) return current;
 
+    // 先登记 Promise，后续同一 taskId 的并发 run 会复用它而不是重复 claim。
     const execution = this.execute(task.id, existingAgent, false);
     this.active.set(task.id, execution);
+    // 只在 Map 仍指向本次 Promise 时删除，避免旧执行的 finally 清掉后来登记的新执行。
     const clearActive = () => {
       if (this.active.get(task.id) === execution) this.active.delete(task.id);
     };
@@ -158,10 +183,12 @@ export class TaskOrchestrator extends EventEmitter {
     const current = this.active.get(taskId);
     if (current) return current;
 
+    // 验证阶段继续已有 attempt；普通执行阶段则重新 claim 并从 checkpoint 恢复。
     const execution = task.status === 'verifying'
       ? this.resumeVerification(taskId, task)
       : this.execute(taskId, undefined, true);
     this.active.set(taskId, execution);
+    // identity check 与 run() 相同：只允许本次 Promise 清除自己的活动登记。
     const clearActive = () => {
       if (this.active.get(taskId) === execution) this.active.delete(taskId);
     };
@@ -174,8 +201,10 @@ export class TaskOrchestrator extends EventEmitter {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = undefined;
     }
+    // 先让存储层清理过期 lease，再按清理后的可恢复列表决定本进程能否接管。
     const expired = await this.config.taskStore.recoverExpiredTasks();
     const allTasks = await this.config.taskStore.listTasks();
+    // 只从根任务启动恢复；子任务由其父 Agent 的恢复流程重建，避免重复启动整棵树。
     const roots = allTasks.filter(task =>
       task.parentId === undefined &&
       (task.status === 'queued' ||
@@ -183,9 +212,11 @@ export class TaskOrchestrator extends EventEmitter {
         task.status === 'waiting_process' ||
         task.status === 'verifying'),
     );
+    // recoverable 集合来自存储层可自动恢复的任务筛选；有有效租约的任务不会被当前 worker 抢跑。
     const recoverable = new Set(
       (await this.config.taskStore.listRecoverableTasks()).map(task => task.id),
     );
+    // 下列计数按每个根任务的恢复结果累计，最终作为 recover() 的调用摘要返回。
     let started = 0;
     let failed = 0;
     let blocked = 0;
@@ -249,6 +280,7 @@ export class TaskOrchestrator extends EventEmitter {
     const task = await this.config.taskStore.getTask(taskId);
     if (!task || TERMINAL.has(task.status)) return false;
 
+    // 先中断进程内的执行者，再用 TaskStore 做带 attempt/owner 校验的持久化取消。
     const agent = this.activeAgents.get(taskId);
     agent?.stop(taskId);
     this.activeVerifications.get(taskId)?.abort();
@@ -360,7 +392,9 @@ export class TaskOrchestrator extends EventEmitter {
     preferredAgent: PlainAgent | undefined,
     recovering: boolean,
   ): Promise<string> {
+    // 当前 attempt 使用的 Agent；遇到可重试错误时会置空，避免继续使用失败的实例。
     let agent = preferredAgent;
+    // 恢复执行时需要调用宿主准备回调以重载状态；首次正常 run 不重复执行准备步骤。
     let shouldPrepare = recovering;
 
     while (true) {
@@ -369,6 +403,7 @@ export class TaskOrchestrator extends EventEmitter {
       if (task.status === 'cancelled') throw abortError(`Task ${taskId} was cancelled`);
       if (TERMINAL.has(task.status)) return this.resultText(task);
 
+      // claimed 是本轮 attempt 的权威快照，后续写入都用它携带的 attempt 做 fencing 校验。
       const claimed = await this.config.taskStore.claimTask(taskId, this.workerId);
       if (!claimed) {
         const current = await this.config.taskStore.getTask(taskId);
@@ -377,7 +412,9 @@ export class TaskOrchestrator extends EventEmitter {
         throw new Error(`Task ${taskId} could not be claimed`);
       }
 
+      // 保存本轮实际执行的 Agent，供 finally 中解绑事件并清理活动引用。
       let runningAgent: PlainAgent | undefined;
+      // 保存精确的监听器引用，确保 finally 只解除本轮注册的回调。
       let onAgentEvent: ((event: AgentEvent) => void) | undefined;
       try {
         agent ??= this.config.createAgent(claimed.sessionId);
@@ -396,6 +433,7 @@ export class TaskOrchestrator extends EventEmitter {
         runningAgent.on('event', onAgentEvent);
         this.activeAgents.set(taskId, runningAgent);
         this.activeAttempts.set(taskId, claimed.attempt);
+        // 续租失败可能多次回调；只向 Agent 发送一次 stop，避免重复终止流程。
         let leaseLost = false;
         const onLeaseLost = () => {
           if (leaseLost) return;
@@ -422,7 +460,7 @@ export class TaskOrchestrator extends EventEmitter {
       }
 
       try {
-        let output: string;
+        // runTurn/resume 提供可恢复执行；旧版轻量 Agent 则走下方 submit 兼容分支。
         const durableAgent = runningAgent as PlainAgent & {
           runTurn?: (
             taskId: string,
@@ -447,8 +485,13 @@ export class TaskOrchestrator extends EventEmitter {
           }>;
         };
 
+        // Agent 的最终回答；只有验证流程允许完成后才作为成功结果写入任务记录。
+        let output: string;
+
         if (typeof durableAgent.runTurn === 'function' && typeof durableAgent.resume === 'function') {
           await (runningAgent as any).recoverPendingSubagents?.(taskId);
+          // 每个 turn 限制模型迭代数，暂停后在同一 attempt 内续跑，并在续跑间隔续租。
+          // turn 是当前有界执行段的结果；paused 只结束这一段，不结束任务 attempt。
           let turn = claimed.checkpointId
             ? await durableAgent.resume(claimed.id, claimed.checkpointId)
             : await durableAgent.runTurn(claimed.id, claimed.prompt, {
@@ -502,8 +545,10 @@ export class TaskOrchestrator extends EventEmitter {
           summary: summarize(output),
         };
 
+        // 验证命令单独使用取消控制器，cancel 或租约丢失时可终止外部进程。
         const controller = new AbortController();
         this.activeVerifications.set(taskId, controller);
+        // 验证结果决定任务的最终状态；required 策略通过前任务保持 verifying。
         let verification;
         try {
           verification = await runVerificationFlow(
@@ -556,6 +601,7 @@ export class TaskOrchestrator extends EventEmitter {
         this.emit('task-completed', { taskId, result });
         return output;
       } catch (error) {
+        // 重新读取存储状态，区分取消、终态、租约丢失与仍可安全重试的异常。
         const current = await this.config.taskStore.getTask(taskId);
         if (current?.status === 'cancelled') {
           await this.appendTaskEvent(taskId, 'task-cancelled', { workerId: this.workerId });

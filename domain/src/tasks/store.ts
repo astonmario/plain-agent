@@ -8,6 +8,7 @@ import type {
 
 export type TaskTerminalStatus = 'completed' | 'failed' | 'cancelled';
 
+/** TaskStore 将任务状态、事件、checkpoint 与验证记录作为同一持久化边界管理。 */
 export interface TaskStore {
   createTask(task: TaskRecord): Promise<void>;
   saveTask(task: TaskRecord): Promise<void>;
@@ -50,10 +51,12 @@ export interface TaskStore {
   /** Cancel only the exact attempt that still owns the lease. */
   cancelAttempt(taskId: string, workerId: string, attempt: number, result?: unknown): Promise<boolean>;
 
+  /** 原子领取最早可运行任务，并为新 attempt 建立 worker 租约。 */
   claimNext(workerId: string): Promise<TaskRecord | null>;
   claimTask(taskId: string, workerId: string): Promise<TaskRecord | null>;
   renewLease(taskId: string, workerId: string, attempt?: number): Promise<boolean>;
   releaseLease(taskId: string, workerId: string, attempt?: number): Promise<boolean>;
+  /** 回收过期租约；普通执行任务排队重试，验证任务保留 attempt 供原地续跑。 */
   recoverExpiredTasks(now?: number): Promise<number>;
   /**
    * Tasks that can be resumed without an external wakeup.
@@ -67,6 +70,7 @@ export interface TaskStore {
   createCheckpoint(checkpoint: TaskCheckpoint): Promise<void>;
   getCheckpoint(checkpointId: string): Promise<TaskCheckpoint | null>;
   getLatestCheckpoint(taskId: string): Promise<TaskCheckpoint | null>;
+  /** 原子写入 checkpoint、更新任务指针并追加事件；guard 用于拒绝过期 worker。 */
   commitCheckpoint(
     taskId: string,
     checkpoint: TaskCheckpoint,

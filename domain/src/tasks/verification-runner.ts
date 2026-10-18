@@ -79,6 +79,7 @@ function runProcess(
       aborted: boolean;
       error?: string;
     }) => {
+      // Abort、超时、error 与 close 可能连续到达；settled 保证调用方和持久化层只收到一次结果。
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
@@ -119,6 +120,7 @@ function runProcess(
 
     const onChunk = (chunk: Buffer, decode: (value: Buffer) => string) => {
       const text = decode(chunk);
+      // 输出全文流入日志供审计，内存只保留尾部，避免长验证命令耗尽 worker 内存。
       tail = appendTail(tail, text);
       if (log && !log.destroyed) log.write(text);
     };

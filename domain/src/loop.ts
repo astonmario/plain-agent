@@ -141,6 +141,7 @@ export async function agentLoop(
     let responseToolCalls: ToolCall[] | undefined;
     let resumedToolBatch = false;
     if (i === 0 && options.resumeToolCalls && options.resumeToolCalls.length > 0) {
+      // after_llm checkpoint 已保存模型响应；直接执行原工具批次，避免再次请求模型生成不同调用。
       responseToolCalls = options.resumeToolCalls;
       resumedToolBatch = true;
     } else {
@@ -227,6 +228,7 @@ export async function agentLoop(
       // 每个 tool_call 都必须有对应的 tool 消息，否则下次请求会被 API 拒绝；
       // 中断时未执行的调用补"已取消"
       for (const call of responseToolCalls) {
+        // 每个模型工具调用都要有配对结果消息；未执行项写入取消结果以保持对话格式可恢复。
         const toolMessage = {
           role: 'tool',
           tool_call_id: call.id,

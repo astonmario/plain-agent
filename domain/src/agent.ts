@@ -758,6 +758,7 @@ export class PlainAgent extends EventEmitter {
           await this.storage.saveMessage(this.sessionId, message, context.taskId);
         }
       }
+      // 先持久化消息再推进游标；恢复时游标只指向已写入的任务 transcript。
       context.messages.push(message);
       await taskStore?.appendEvent(context.taskId, 'message-persisted', {
         role: message.role,
@@ -788,6 +789,7 @@ export class PlainAgent extends EventEmitter {
           : 'Tool batch persisted; ready for next model turn',
         createdAt: Date.now(),
       };
+      // checkpoint 与事件需由存储层原子提交，并校验当前 attempt/lease，避免过期 worker 覆盖新状态。
       const committed = await taskStore.commitCheckpoint(
         context.taskId,
         checkpoint,
@@ -932,6 +934,7 @@ export class PlainAgent extends EventEmitter {
     if (pending.length === 0) return { status: 'ready', toolCalls: [] };
     const store = this.getTaskStore();
     if (!store) return { status: 'ready', toolCalls: pending };
+    // 从事件日志区分“已完成但 transcript 尚未补齐”和“执行结果未知”的工具调用。
     const events = await store.listEvents(taskId);
     const completed = new Map<string, string>();
     const started = new Map<string, { tool: string }>();
@@ -968,6 +971,7 @@ export class PlainAgent extends EventEmitter {
       const tool = this.config.tools.find(item => item.name === call.function.name);
       const replayPolicy = tool?.meta?.replay ?? (tool?.meta?.readonly ? 'safe' : 'unsafe');
       if (started.has(call.id) && replayPolicy === 'unsafe') {
+        // 有副作用的工具若在崩溃前启动但未记下结果，重放可能重复执行，因此将任务阻塞交由人工处理。
         const reason = `Tool ${call.function.name} started before the crash and its result is unknown`;
         await store.appendEvent(taskId, 'task-blocked', {
           reason: 'unknown-tool-outcome',

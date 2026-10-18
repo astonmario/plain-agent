@@ -71,6 +71,7 @@ export async function runVerificationFlow(
   );
   if (!verification) return { status: 'not-owner' };
 
+  // 检查项逐项落盘；进程重启后可跳过已通过项，并按 rerunSafe 决定是否重跑中断项。
   deps.notify?.('verification-started', {
     verificationId: verification.id,
     attempt: input.attempt,
@@ -166,6 +167,7 @@ async function executeChecks(
       failures.push('verification-timeout');
       break;
     }
+    // 每个外部检查启动前再次确认租约，避免失去所有权后继续执行验证命令。
     if (!(await deps.keepAlive())) return 'not-owner';
 
     const started = await deps.store.startVerificationCheck(

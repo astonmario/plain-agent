@@ -288,6 +288,7 @@ export class MemoryTaskStore implements TaskStore {
       return null;
     }
 
+    // 每次重新领取都递增 attempt；后续写入需带回该值以隔离旧 worker。
     const claimed: TaskRecord = {
       ...current,
       status: 'running',
@@ -439,6 +440,7 @@ export class MemoryTaskStore implements TaskStore {
     event: { type: string; data: unknown },
     guard?: { workerId?: string; attempt?: number },
   ): Promise<boolean> {
+    // 内存实现同步校验并更新同一份记录，保持与 SQLite 的事务语义一致。
     const current = this.tasks.get(taskId);
     if (!current || checkpoint.taskId !== taskId) return false;
     if (
@@ -547,6 +549,7 @@ export class MemoryTaskStore implements TaskStore {
         current.leaseUntil <= now);
     if (!current || !free) return null;
 
+    // 验证接管仅转移租约，不递增 attempt，避免重复执行 Agent 主流程。
     const verification = [...this.verifications.values()]
       .filter(record => record.taskId === taskId && record.attempt === current.attempt)
       .sort((a, b) => b.startedAt - a.startedAt)[0];

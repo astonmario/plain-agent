@@ -13,12 +13,15 @@ export interface TaskCheckpoint {
   taskId: string;
   attempt: number;
   iteration: number;
+  /** 已持久化的非 system 消息数量，用于定位恢复时的 transcript 边界。 */
   transcriptCursor: number;
+  /** 描述崩溃发生在哪个执行边界，以及恢复后应采取的动作。 */
   state: {
     phase: TaskCheckpointPhase;
     nextAction: TaskCheckpointAction;
     pendingChildIds: string[];
     pendingJobIds: string[];
+    /** after_llm 阶段尚未执行或确认结果的模型工具调用。 */
     pendingToolCalls?: ToolCall[];
     contextSummary?: string;
   };

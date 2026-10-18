@@ -1,6 +1,7 @@
 import type { TaskStatus } from './types';
 
 export const ALLOWED_TASK_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
+  // 状态图是持久化任务的合法迁移白名单；终态保持不可逆，失败任务仅能显式重新排队。
   queued: ['running', 'blocked', 'cancelled'],
   running: [
     'queued',

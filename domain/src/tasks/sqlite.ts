@@ -503,6 +503,7 @@ export class SQLiteTaskStore implements TaskStore {
   private async claimRow(taskId: string, workerId: string): Promise<TaskRecord | null> {
     const now = Date.now();
     const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    // IMMEDIATE 事务串行化竞争中的 claim，确保只有一个 worker 能递增 attempt 并取得租约。
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db.prepare(`
@@ -609,6 +610,7 @@ export class SQLiteTaskStore implements TaskStore {
         AND lease_until <= ?
     `).all(...RECOVERABLE_STATUSES, now) as any[];
     let recovered = 0;
+    // 回收状态变更和对应事件放在同一事务，避免重启后只完成一半恢复记录。
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const row of rows) {
@@ -768,6 +770,7 @@ export class SQLiteTaskStore implements TaskStore {
   ): Promise<boolean> {
     if (checkpoint.taskId !== taskId) return false;
     const now = Date.now();
+    // checkpoint 行、任务当前指针和事件必须一起提交，恢复才不会看到相互矛盾的边界。
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const task = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(taskId) as any;
@@ -913,6 +916,7 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
   ): Promise<{ task: TaskRecord; verification: TaskVerificationRecord } | null> {
     const now = Date.now();
+    // 接管验证租约使用事务条件更新，防止两个恢复 worker 同时继续同一组检查。
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const task = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(taskId) as any;

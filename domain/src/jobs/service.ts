@@ -53,6 +53,7 @@ export class BackgroundJobService {
    * job 完成：先落盘（结果保存不依赖模型是否读取），再进内存队列待 submit 注入。
    */
   private handleDone(job: BashJob): void {
+    // 先尽力持久化完整结果，再缓存待注入摘要；Agent 不必在后台进程结束时仍处于运行状态。
     if (this.storage?.saveJob) {
       const record: PersistedJob = {
         id: job.id,

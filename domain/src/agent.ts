@@ -20,6 +20,7 @@ import { randomUUID } from 'crypto';
 import { agentLoop } from './loop';
 import type { AgentLoopBoundary, AgentLoopOptions } from './loop';
 import { HistoryManager } from './history-manager';
+import type { AnchorSnapshot } from './anchor';
 import { createHistoryLookupTool, createHistorySearchTool } from './tools/history-lookup';
 import { JobRegistry } from './tools/jobs';
 import { DEFAULT_SYSTEM_PROMPT } from './prompt';
@@ -427,6 +428,42 @@ export class PlainAgent extends EventEmitter {
    * - 每个任务有独立的 AbortController，互不干扰
    * - 可以通过 taskId 精确停止特定任务
    */
+  private async loadAnchor(taskId?: string): Promise<AnchorSnapshot | null> {
+    if (!this.storage?.getAnchor) return null;
+    try {
+      return await this.storage.getAnchor(this.sessionId, taskId);
+    } catch (error) {
+      console.error('Failed to load anchor:', error);
+      return null;
+    }
+  }
+
+  private async persistAnchor(anchor: AnchorSnapshot, taskId?: string): Promise<void> {
+    if (!this.storage?.saveAnchor) return;
+    try {
+      const saved = await this.storage.saveAnchor(
+        this.sessionId,
+        anchor,
+        taskId,
+        anchor.version - 1,
+      );
+      if (!saved) {
+        console.warn('Anchor version conflict; keeping in-memory anchor for this turn');
+      }
+    } catch (error) {
+      console.error('Failed to save anchor:', error);
+    }
+  }
+
+  private async deleteAnchor(taskId?: string): Promise<void> {
+    if (!this.storage?.deleteAnchor) return;
+    try {
+      await this.storage.deleteAnchor(this.sessionId, taskId);
+    } catch (error) {
+      console.error('Failed to delete anchor:', error);
+    }
+  }
+
   async submit(task: string, taskId?: string): Promise<string> {
     // 生成任务 ID
     const id = taskId || randomUUID();
@@ -490,66 +527,41 @@ export class PlainAgent extends EventEmitter {
     });
 
     try {
-      // 准备发送给 LLM 的消息（可能是压缩版本）
-      // 注意：必须拷贝一份。agentLoop 会往 messagesToSend 末尾追加新消息，
-      // 若与 fullMessages 共享同一数组引用，下方按长度差计算新增消息时会得到 0，
-      // 导致消息永远不被持久化
-      let messagesToSend = [...this.fullMessages];
+      // 准备发送给 LLM 的消息：优先复用已持久化的工作记忆锚点，只压缩新增部分
+      const previousAnchor = await this.loadAnchor();
+      const prepared = await this.historyManager.prepareContext(
+        this.fullMessages,
+        previousAnchor,
+        this.config.llm,
+        abortController.signal,
+      );
+      let messagesToSend = prepared.send;
+      this.compressedMessages = messagesToSend;
 
-      // 在执行前检查并压缩消息历史
-      if (this.historyManager.shouldCompress(this.fullMessages)) {
-        // 获取会话健康状况
-        const health = this.historyManager.getSessionHealth(this.fullMessages);
+      if (prepared.stale && previousAnchor) {
+        await this.deleteAnchor();
+      }
+      if (prepared.changed && prepared.anchor) {
+        await this.persistAnchor(prepared.anchor);
+      }
 
-        this.emitEvent({
-          type: 'thinking',
-          content: `检测到压缩触发条件：${health.reason.join('；')}`,
-          timestamp: Date.now()
-        });
-
-        // 生成压缩版本（不修改 fullMessages）
-        const result = await this.historyManager.compress(
-          this.fullMessages,
-          this.config.llm,
-          abortController.signal
-        );
-
-        messagesToSend = result.compressed;
-        this.compressedMessages = messagesToSend;
-
-        // 发射压缩事件
-        const usage = this.historyManager.getTokenUsage(messagesToSend);
+      if (prepared.level > 0) {
         this.emitEvent({
           type: 'compression',
-          level: result.level as 1 | 2 | 3,
-          tokensBefore: result.health.tokenUsage,
-          tokensAfter: usage.tokens,
-          timestamp: Date.now()
+          level: prepared.level as 1 | 2 | 3,
+          tokensBefore: prepared.tokensBefore,
+          tokensAfter: prepared.tokensAfter,
+          timestamp: Date.now(),
         });
 
-        // 检查退场警告
-        if (result.warning === 'session-too-long') {
-          this.emitEvent({
-            type: 'session-warning',
-            reason: 'too-long',
-            suggestion: '会话过长，多次触发第三层压缩。建议：1) 开启新会话 2) 转人工处理 3) 拆分任务',
-            timestamp: Date.now()
-          });
-        } else if (result.health.repetitionScore >= 0.4) {
-          // 检测到严重重复行为
+        if (prepared.health.repetitionScore >= 0.4) {
           this.emitEvent({
             type: 'session-warning',
             reason: 'frequent-compression',
-            suggestion: `检测到重复行为（${(result.health.repetitionScore * 100).toFixed(0)}%），Agent 可能陷入困境。建议检查任务或转人工处理。`,
+            suggestion: `检测到重复行为（${(prepared.health.repetitionScore * 100).toFixed(0)}%），Agent 可能陷入困境。建议检查任务或转人工处理。`,
             timestamp: Date.now()
           });
         }
-
-        this.emitEvent({
-          type: 'thinking',
-          content: `压缩完成（Level ${result.level}），当前 ${usage.tokens} tokens (${usage.percentage.toFixed(1)}%)`,
-          timestamp: Date.now()
-        });
       }
 
       // 注入技能目录到 system prompt（只改发送副本，不回写 fullMessages，避免污染持久化）
@@ -568,7 +580,9 @@ export class PlainAgent extends EventEmitter {
       messagesToSend = await this.withSessionPreferences(messagesToSend);
 
       // 执行 ReAct 循环（核心逻辑在 loop.ts）
-      // 注意：messagesToSend 会被 agentLoop 修改，添加新消息
+      // 注意：messagesToSend 会被 agentLoop 追加新消息，但开头是锚点 + tail，
+      // 不能再用「与 fullMessages 的长度差」判断新增消息。
+      const sendCount = messagesToSend.length;
       const result = await agentLoop(
         task,
         messagesToSend,
@@ -578,15 +592,10 @@ export class PlainAgent extends EventEmitter {
         this.config.maxIterations || 150
       );
 
-      // 将新增的消息同步到 fullMessages
-      // agentLoop 会在 messagesToSend 末尾添加新消息
-      const newMessagesCount = messagesToSend.length - this.fullMessages.length;
-      const newMessages: ChatMessage[] = [];
-
-      if (newMessagesCount > 0) {
-        const msgs = messagesToSend.slice(-newMessagesCount);
-        this.fullMessages.push(...msgs);
-        newMessages.push(...msgs);
+      // 循环只会 push，所以从 sendCount 开始的就是本轮新增消息
+      const newMessages: ChatMessage[] = messagesToSend.slice(sendCount);
+      if (newMessages.length > 0) {
+        this.fullMessages.push(...newMessages);
       }
 
       // 使压缩缓存失效（因为有新消息了）
@@ -910,19 +919,27 @@ export class PlainAgent extends EventEmitter {
     };
 
     try {
-      let messagesToSend = [...context.messages];
-      if (this.historyManager.shouldCompress(context.messages)) {
-        const compressed = await this.historyManager.compress(
-          context.messages,
-          this.config.llm,
-          abortController.signal,
-        );
-        messagesToSend = compressed.compressed;
+      const previousAnchor = await this.loadAnchor(context.taskId);
+      const prepared = await this.historyManager.prepareContext(
+        context.messages,
+        previousAnchor,
+        this.config.llm,
+        abortController.signal,
+      );
+      let messagesToSend = prepared.send;
+
+      if (prepared.stale && previousAnchor) {
+        await this.deleteAnchor(context.taskId);
+      }
+      if (prepared.changed && prepared.anchor) {
+        await this.persistAnchor(prepared.anchor, context.taskId);
+      }
+      if (prepared.level > 0) {
         this.emitEvent({
           type: 'compression',
-          level: compressed.level as 1 | 2 | 3,
-          tokensBefore: compressed.health.tokenUsage,
-          tokensAfter: this.historyManager.getTokenUsage(messagesToSend).tokens,
+          level: prepared.level as 1 | 2 | 3,
+          tokensBefore: prepared.tokensBefore,
+          tokensAfter: prepared.tokensAfter,
           timestamp: Date.now(),
         });
       }
@@ -1117,12 +1134,21 @@ export class PlainAgent extends EventEmitter {
   async compressHistory(useQuickMode = false): Promise<void> {
     if (useQuickMode) {
       this.compressedMessages = this.historyManager.compressQuick(this.fullMessages);
-    } else {
-      const result = await this.historyManager.compress(
-        this.fullMessages,
-        this.config.llm
-      );
-      this.compressedMessages = result.compressed;
+      return;
+    }
+
+    const previous = await this.loadAnchor();
+    const prepared = await this.historyManager.prepareContext(
+      this.fullMessages,
+      previous,
+      this.config.llm,
+    );
+    this.compressedMessages = prepared.send;
+    if (prepared.stale && previous) {
+      await this.deleteAnchor();
+    }
+    if (prepared.changed && prepared.anchor) {
+      await this.persistAnchor(prepared.anchor);
     }
   }
 

@@ -26,6 +26,8 @@
     "test:history": "tsx test/test-history.ts",
     "test:lookup": "tsx test/test-history-lookup.ts",
     "test:anchor": "tsx test/test-anchor.ts",
+    "test:anchor-persist": "tsx test/test-anchor-persistence.ts",
+    "test:agent-anchor": "tsx test/test-agent-anchor.ts",
     "test:compression": "tsx test/test-smart-compression.ts",
     "test:mcp": "tsx test/test-mcp.ts",
     "test:jobs": "tsx test/test-job-persistence.ts",

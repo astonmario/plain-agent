@@ -109,7 +109,8 @@ export type {
 } from './types';
 
 export type { HistoryConfig } from './history-manager';
-export type { ConversationAnchor } from './anchor';
+export type { ConversationAnchor, AnchorSnapshot, AnchorCoverage } from './anchor';
+export type { EvidenceEntry, EvidenceKind } from './evidence';
 export type { SessionHealth } from './compression-trigger';
 export type { SkillCrudResult } from './skills';
 export type {

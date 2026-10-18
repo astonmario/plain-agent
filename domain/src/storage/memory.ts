@@ -5,6 +5,7 @@
 import type { SessionStorage, Session, ChatMessage, AgentEvent, PersistedJob } from '../types';
 import type { SessionPreferences } from '../session-preferences';
 import { hasPreferences } from '../session-preferences';
+import type { AnchorSnapshot } from '../anchor';
 import { MemoryTaskStore } from '../tasks';
 import type { TaskStore } from '../tasks';
 
@@ -14,6 +15,7 @@ export class MemoryStorage implements SessionStorage {
   private events = new Map<string, AgentEvent[]>();
   private jobs = new Map<string, Map<string, PersistedJob>>();
   private preferences = new Map<string, SessionPreferences>();
+  private anchors = new Map<string, AnchorSnapshot>();
   private taskStore = new MemoryTaskStore();
 
   getTaskStore(): TaskStore {
@@ -108,12 +110,18 @@ export class MemoryStorage implements SessionStorage {
       for (const key of this.messages.keys()) {
         if (key.startsWith(`${childSession}\u0000`)) this.messages.delete(key);
       }
+      for (const key of this.anchors.keys()) {
+        if (key.startsWith(`${childSession}\u0000`)) this.anchors.delete(key);
+      }
       this.events.delete(childSession);
       this.jobs.delete(childSession);
     }
     this.sessions.delete(sessionId);
     for (const key of this.messages.keys()) {
       if (key.startsWith(`${sessionId}\u0000`)) this.messages.delete(key);
+    }
+    for (const key of this.anchors.keys()) {
+      if (key.startsWith(`${sessionId}\u0000`)) this.anchors.delete(key);
     }
     this.events.delete(sessionId);
     this.jobs.delete(sessionId);
@@ -136,6 +144,35 @@ export class MemoryStorage implements SessionStorage {
       return;
     }
     this.preferences.set(sessionId, { ...preferences, updatedAt: Date.now() });
+  }
+
+  private anchorKey(sessionId: string, taskId?: string): string {
+    return `${sessionId}\u0000${taskId ?? ''}`;
+  }
+
+  async getAnchor(sessionId: string, taskId?: string): Promise<AnchorSnapshot | null> {
+    const anchor = this.anchors.get(this.anchorKey(sessionId, taskId));
+    return anchor ? JSON.parse(JSON.stringify(anchor)) as AnchorSnapshot : null;
+  }
+
+  async saveAnchor(
+    sessionId: string,
+    anchor: AnchorSnapshot,
+    taskId?: string,
+    expectedVersion?: number,
+  ): Promise<boolean> {
+    const key = this.anchorKey(sessionId, taskId);
+    const existing = this.anchors.get(key);
+    if (existing && anchor.version <= existing.version) return false;
+    if (expectedVersion !== undefined && existing && existing.version !== expectedVersion) {
+      return false;
+    }
+    this.anchors.set(key, JSON.parse(JSON.stringify(anchor)) as AnchorSnapshot);
+    return true;
+  }
+
+  async deleteAnchor(sessionId: string, taskId?: string): Promise<void> {
+    this.anchors.delete(this.anchorKey(sessionId, taskId));
   }
 
   async saveJob(sessionId: string, job: PersistedJob): Promise<void> {

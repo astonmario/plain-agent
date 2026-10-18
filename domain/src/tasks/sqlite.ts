@@ -1258,6 +1258,15 @@ export class SQLiteTaskStore implements TaskStore {
   }
 
   async deleteTasksBySession(sessionId: string): Promise<void> {
+    // 只清理任务 transcript 的锚点；会话级锚点（task_id IS NULL）保留
+    this.db.prepare(`
+      DELETE FROM conversation_anchors
+      WHERE task_id IN (
+        SELECT id FROM tasks
+        WHERE session_id = ?
+           OR root_id IN (SELECT root_id FROM tasks WHERE session_id = ?)
+      )
+    `).run(sessionId, sessionId);
     this.db.prepare(`
       DELETE FROM tasks
       WHERE session_id = ?

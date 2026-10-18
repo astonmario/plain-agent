@@ -20,6 +20,8 @@
     "test:history": "pnpm --filter @plain-agent/domain test:history",
     "test:lookup": "pnpm --filter @plain-agent/domain test:lookup",
     "test:anchor": "pnpm --filter @plain-agent/domain test:anchor",
+    "test:anchor-persist": "pnpm --filter @plain-agent/domain test:anchor-persist",
+    "test:agent-anchor": "pnpm --filter @plain-agent/domain test:agent-anchor",
     "test:compression": "pnpm --filter @plain-agent/domain test:compression",
     "test:subagent": "pnpm --filter @plain-agent/domain test:subagent",
     "test:tasks": "pnpm --filter @plain-agent/domain test:tasks",

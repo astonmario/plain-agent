@@ -9,8 +9,14 @@
 
 import type { ChatMessage, LLMConfig } from './types';
 import { callLLM } from './llm';
-import { AnchorManager, type ConversationAnchor } from './anchor';
+import { AnchorManager, type AnchorSnapshot, type ConversationAnchor } from './anchor';
 import { CompressionTrigger, type SessionHealth } from './compression-trigger';
+import {
+  extractEvidenceFromMessages,
+  extractEvidenceFromToolResult,
+  hashCoveredMessage,
+  renderEvidenceEnvelope,
+} from './evidence';
 
 // ============ 配置 ============
 
@@ -31,6 +37,19 @@ const DEFAULT_CONFIG: Required<HistoryConfig> = {
   compressionThreshold: 150_000,
   aggressiveThreshold: 180_000,
 };
+
+/** 一次上下文准备的结果：发送副本 + 需要持久化的锚点 */
+export interface PreparedContext {
+  send: ChatMessage[];
+  anchor: AnchorSnapshot | null;
+  level: 0 | 1 | 2 | 3;
+  health: SessionHealth;
+  changed: boolean;
+  /** 持久化的锚点与当前 transcript 对不上 */
+  stale: boolean;
+  tokensBefore: number;
+  tokensAfter: number;
+}
 
 // ============ Token 估算 ============
 
@@ -165,9 +184,21 @@ export function compressToolOutputs(
       }
 
       const type = detectContentType(msg.content);
+      const toolName = msg.tool_call_id ? toolNames.get(msg.tool_call_id) : undefined;
+
+      // 错误证据不能按普通内容截断：换成保留关键现场的信封
+      const evidence = extractEvidenceFromToolResult(msg.content, {
+        callId: msg.tool_call_id,
+        toolName,
+      });
+      if (evidence.length > 0 && msg.content.length > cfg.maxToolOutputLength) {
+        result.push({ ...msg, content: renderEvidenceEnvelope(evidence[0]) });
+        continue;
+      }
+
       const compressed = truncateContent(msg.content, cfg.maxToolOutputLength, type, {
         callId: msg.tool_call_id,
-        toolName: msg.tool_call_id ? toolNames.get(msg.tool_call_id) : undefined,
+        toolName,
         lookupAvailable: cfg.enabled,
       });
 
@@ -314,9 +345,11 @@ export async function compressAggressively(
   );
 
   if (!anchorMsg || !anchorMsg.content) {
-    // 没有 Anchor，直接保留最近消息
+    // 没有 Anchor：保留 system 和最近消息，不能把 system prompt 一起丢掉
     const keep = Math.max(3, Math.floor(cfg.keepRecentMessages / 2));
-    return messages.slice(-keep);
+    const systems = messages.filter(msg => msg.role === 'system');
+    const recent = messages.filter(msg => msg.role !== 'system').slice(-keep);
+    return [...systems, ...recent];
   }
 
   // 使用 LLM 压缩 Anchor 为超简化摘要
@@ -376,7 +409,10 @@ export class HistoryManager {
   /** 下一次 L1 压缩时豁免截断的 tool call id（一次性） */
   private exemptCallIds = new Set<string>();
 
-  constructor(config: HistoryConfig = {}) {
+  constructor(
+    config: HistoryConfig = {},
+    private readonly anchorManager: AnchorManager = new AnchorManager(),
+  ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.trigger = new CompressionTrigger(this.config.maxTokens);
   }
@@ -412,6 +448,158 @@ export class HistoryManager {
       percentage: (tokens / this.config.maxTokens) * 100,
       needsCompression: tokens >= this.config.compressionThreshold,
     };
+  }
+
+  /**
+   * 增量准备发送上下文：优先复用持久化锚点，只对新增的 delta 做摘要。
+   */
+  async prepareContext(
+    fullMessages: ChatMessage[],
+    savedAnchor: AnchorSnapshot | null,
+    llmConfig: LLMConfig,
+    signal?: AbortSignal,
+  ): Promise<PreparedContext> {
+    const cfg = this.config;
+    const systems = fullMessages.filter((m) => m.role === 'system');
+    const nonSystem = fullMessages.filter((m) => m.role !== 'system');
+    const tokensBefore = estimateTokens(fullMessages);
+    const validated = savedAnchor ? this.validateAnchor(savedAnchor, nonSystem) : null;
+    const stale = Boolean(savedAnchor && !validated);
+    let anchor = validated;
+
+    const anchorMessage = (current: AnchorSnapshot): ChatMessage =>
+      this.anchorManager.anchorToSystemMessage(current.state);
+    const compose = (current: AnchorSnapshot | null, tail: ChatMessage[]): ChatMessage[] => [
+      ...systems,
+      ...(current ? [anchorMessage(current)] : []),
+      ...tail,
+    ];
+
+    let send = compose(anchor, nonSystem.slice(anchor?.coverage.to ?? 0));
+    let health = this.trigger.evaluate(send);
+
+    if (!health.shouldCompress) {
+      return {
+        send,
+        anchor,
+        level: 0,
+        health,
+        changed: false,
+        stale,
+        tokensBefore,
+        tokensAfter: estimateTokens(send),
+      };
+    }
+
+    // L1：只清 tail 的工具输出
+    send = compressToolOutputs(send, cfg, this.exemptCallIds);
+    this.exemptCallIds.clear();
+    const covered = anchor?.coverage.to ?? 0;
+    const tailStart = systems.length + (anchor ? 1 : 0);
+    const truncatedTail = send.slice(tailStart);
+    let tailForSend = truncatedTail;
+    let level: 0 | 1 | 2 | 3 = 1;
+    let changed = false;
+    health = this.trigger.evaluate(send);
+
+    if (health.shouldCompress) {
+      const target = Math.max(covered, nonSystem.length - cfg.keepRecentMessages);
+
+      if (target > covered) {
+        const delta = nonSystem.slice(covered, target);
+        try {
+          const evidence = extractEvidenceFromMessages(delta);
+          const state = anchor
+            ? await this.anchorManager.updateAnchor(
+                anchor.state,
+                delta,
+                covered,
+                target,
+                llmConfig,
+                signal,
+                evidence,
+              )
+            : await this.anchorManager.createAnchor(
+                delta,
+                0,
+                delta.length,
+                llmConfig,
+                signal,
+                evidence,
+              );
+
+          const last = nonSystem[target - 1];
+          anchor = {
+            version: (anchor?.version ?? 0) + 1,
+            coverage: {
+              from: 0,
+              to: target,
+              ...(last ? { lastHash: hashCoveredMessage(last) } : {}),
+            },
+            state,
+            tokensBefore,
+            updatedAt: Date.now(),
+          };
+          // 用 L1 后的 tail 重建，避免把刚清掉的长输出又带回来
+          tailForSend = truncatedTail.slice(target - covered);
+          send = compose(anchor, tailForSend);
+          level = 2;
+          changed = true;
+          health = this.trigger.evaluate(send);
+        } catch (error) {
+          // 摘要失败不能毁掉本轮：退回 L1 的发送副本，下一轮再试
+          console.warn('Anchor update failed; falling back to L1 context:', error);
+          return {
+            send,
+            anchor,
+            level: 1,
+            health,
+            changed: false,
+            stale,
+            tokensBefore,
+            tokensAfter: estimateTokens(send),
+          };
+        }
+      }
+    }
+
+    // L3：只压锚点结构，证据不丢
+    if (health.shouldCompress) {
+      if (anchor) {
+        const state = this.anchorManager.compactAnchor(anchor.state);
+        anchor = { ...anchor, version: anchor.version + 1, state, updatedAt: Date.now() };
+        send = compose(anchor, tailForSend);
+        level = 3;
+        changed = true;
+      } else {
+        const keep = Math.max(3, Math.floor(cfg.keepRecentMessages / 2));
+        send = [...systems, ...truncatedTail.slice(-keep)];
+        level = 3;
+      }
+      health = this.trigger.evaluate(send);
+    }
+
+    const tokensAfter = estimateTokens(send);
+    return {
+      send,
+      anchor: anchor ? { ...anchor, tokensAfter } : null,
+      level,
+      health,
+      changed,
+      stale,
+      tokensBefore,
+      tokensAfter,
+    };
+  }
+
+  private validateAnchor(anchor: AnchorSnapshot, nonSystem: ChatMessage[]): AnchorSnapshot | null {
+    const to = anchor.coverage?.to ?? 0;
+    if (!Number.isFinite(to) || to <= 0 || to > nonSystem.length) return null;
+    if (anchor.coverage.lastHash) {
+      const last = nonSystem[to - 1];
+      if (!last || hashCoveredMessage(last) !== anchor.coverage.lastHash) return null;
+    }
+    return anchor;
   }
 
   /**

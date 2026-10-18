@@ -8,6 +8,7 @@ import { createRequire } from 'module';
 import type { SessionStorage, Session, ChatMessage, AgentEvent, PersistedJob } from '../types';
 import type { SessionPreferences } from '../session-preferences';
 import { hasPreferences } from '../session-preferences';
+import type { AnchorSnapshot } from '../anchor';
 import { SQLiteTaskStore } from '../tasks';
 import type { TaskStore } from '../tasks';
 
@@ -87,6 +88,24 @@ export class SQLiteStorage implements SessionStorage {
         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
       );
 
+      -- 工作记忆锚点（每个会话/任务 transcript 一份）
+      CREATE TABLE IF NOT EXISTS conversation_anchors (
+        scope_key       TEXT PRIMARY KEY,
+        session_id      TEXT NOT NULL,
+        task_id         TEXT,
+        version         INTEGER NOT NULL,
+        covered_from    INTEGER NOT NULL DEFAULT 0,
+        covered_to      INTEGER NOT NULL,
+        covered_last_id INTEGER,
+        covered_hash    TEXT,
+        state_json      TEXT NOT NULL,
+        tokens_before   INTEGER,
+        tokens_after    INTEGER,
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+
       -- 索引
       CREATE INDEX IF NOT EXISTS idx_messages_session
         ON messages(session_id, id);
@@ -94,6 +113,8 @@ export class SQLiteStorage implements SessionStorage {
         ON events(session_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_pending
         ON jobs(session_id, consumed_at);
+      CREATE INDEX IF NOT EXISTS idx_anchors_session
+        ON conversation_anchors(session_id, task_id);
     `);
     this.ensureMessageColumn('task_id', 'TEXT');
     this.ensureSessionColumn('preferences_json', 'TEXT');
@@ -256,6 +277,94 @@ export class SQLiteStorage implements SessionStorage {
       SET preferences_json = ?, updated_at = ?
       WHERE id = ?
     `).run(payload, Date.now(), sessionId);
+  }
+
+  private anchorScopeKey(sessionId: string, taskId?: string): string {
+    return taskId ? `task:${sessionId}:${taskId}` : `session:${sessionId}`;
+  }
+
+  async getAnchor(sessionId: string, taskId?: string): Promise<AnchorSnapshot | null> {
+    const row = this.db.prepare(`
+      SELECT version, covered_from, covered_to, covered_last_id, covered_hash,
+             state_json, tokens_before, tokens_after, updated_at
+      FROM conversation_anchors
+      WHERE scope_key = ?
+    `).get(this.anchorScopeKey(sessionId, taskId)) as any | undefined;
+    if (!row) return null;
+    try {
+      return {
+        version: row.version,
+        coverage: {
+          from: row.covered_from,
+          to: row.covered_to,
+          ...(row.covered_hash ? { lastHash: row.covered_hash } : {}),
+          ...(row.covered_last_id !== null ? { lastMessageId: row.covered_last_id } : {}),
+        },
+        state: JSON.parse(row.state_json),
+        ...(row.tokens_before !== null ? { tokensBefore: row.tokens_before } : {}),
+        ...(row.tokens_after !== null ? { tokensAfter: row.tokens_after } : {}),
+        updatedAt: row.updated_at,
+      };
+    } catch {
+      // state_json 损坏：删掉，下次重新生成
+      this.db.prepare(`DELETE FROM conversation_anchors WHERE scope_key = ?`)
+        .run(this.anchorScopeKey(sessionId, taskId));
+      return null;
+    }
+  }
+
+  async saveAnchor(
+    sessionId: string,
+    anchor: AnchorSnapshot,
+    taskId?: string,
+    expectedVersion?: number,
+  ): Promise<boolean> {
+    const now = Date.now();
+    const expectedClause = expectedVersion === undefined
+      ? ''
+      : 'AND conversation_anchors.version = ?';
+    const params: unknown[] = [
+      this.anchorScopeKey(sessionId, taskId),
+      sessionId,
+      taskId ?? null,
+      anchor.version,
+      anchor.coverage.from,
+      anchor.coverage.to,
+      anchor.coverage.lastMessageId ?? null,
+      anchor.coverage.lastHash ?? null,
+      JSON.stringify(anchor.state),
+      anchor.tokensBefore ?? null,
+      anchor.tokensAfter ?? null,
+      now,
+      now,
+    ];
+    if (expectedVersion !== undefined) params.push(expectedVersion);
+
+    const result = this.db.prepare(`
+      INSERT INTO conversation_anchors (
+        scope_key, session_id, task_id, version, covered_from, covered_to,
+        covered_last_id, covered_hash, state_json, tokens_before, tokens_after,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(scope_key) DO UPDATE SET
+        version = excluded.version,
+        covered_from = excluded.covered_from,
+        covered_to = excluded.covered_to,
+        covered_last_id = excluded.covered_last_id,
+        covered_hash = excluded.covered_hash,
+        state_json = excluded.state_json,
+        tokens_before = excluded.tokens_before,
+        tokens_after = excluded.tokens_after,
+        updated_at = excluded.updated_at
+      WHERE excluded.version > conversation_anchors.version ${expectedClause}
+    `).run(...params) as any;
+
+    return Number(result?.changes ?? 0) === 1;
+  }
+
+  async deleteAnchor(sessionId: string, taskId?: string): Promise<void> {
+    this.db.prepare(`DELETE FROM conversation_anchors WHERE scope_key = ?`)
+      .run(this.anchorScopeKey(sessionId, taskId));
   }
 
   async deleteSession(sessionId: string): Promise<void> {

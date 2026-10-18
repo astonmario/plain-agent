@@ -5,6 +5,7 @@
 
 import type { TaskStore } from './tasks/store';
 import type { SessionPreferences } from './session-preferences';
+import type { AnchorSnapshot } from './anchor';
 
 // ============ LLM 相关类型 ============
 
@@ -178,6 +179,21 @@ export interface SessionStorage {
    */
   getSessionPreferences?(sessionId: string): Promise<SessionPreferences | null>;
   saveSessionPreferences?(sessionId: string, preferences: SessionPreferences): Promise<void>;
+
+  /**
+   * 工作记忆锚点（可选实现）。
+   * 键 = sessionId + taskId（taskId 为空表示交互会话）。
+   * 未实现时退化为“每次重新摘要”。
+   */
+  getAnchor?(sessionId: string, taskId?: string): Promise<AnchorSnapshot | null>;
+  /** 版本必须单调递增；返回 false 表示被并发更新抢先。 */
+  saveAnchor?(
+    sessionId: string,
+    anchor: AnchorSnapshot,
+    taskId?: string,
+    expectedVersion?: number,
+  ): Promise<boolean>;
+  deleteAnchor?(sessionId: string, taskId?: string): Promise<void>;
 }
 
 export interface Session {

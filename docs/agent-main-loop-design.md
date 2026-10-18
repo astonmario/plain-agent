@@ -836,6 +836,8 @@ consumed_at = NULL
 - 每次 `saveJob` 顺手删除 7 天前已消费的记录，避免表无限增长。
 
 > **`jobs.output` 不是 `messages` 里工具结果的来源。** 工具结果在调用当时就作为 `tool` 消息写进 `messages`；`jobs` 只是后台任务完成后的副本，用途是「下次 `submit` 时注入 prompt 前缀」和「重启后补注」。连 `job_output` 工具读的也是内存里的 `JobRegistry` 或 `~/.plain-agent/sessions/<sid>/jobs/<jobId>.log`，不是这张表。
+>
+> 落库、队列、预算和 prompt 前缀拼装统一由 `BackgroundJobService`（`domain/src/jobs/service.ts`）负责；`PlainAgent` 只在 `submit` 时调用 `drainPromptPrefix()`，工具层只拿 `JobRegistry`。
 
 ### 9.4 任务侧：tasks / task_events / task_checkpoints
 
@@ -1335,7 +1337,7 @@ CREATE TABLE IF NOT EXISTS conversation_anchors (
 
 ```
 ① 后台任务（bash 的 & 模式）
-   bash 启动 ─► JobRegistry ─(完成)─► pendingJobResults 队列
+   bash 启动 ─► JobRegistry ─(完成)─► BackgroundJobService ─► jobs 表 + 待注入队列
                                            │
    下一次 submit ─► 注入为 prompt 前缀（单条 ≤2000 字、总量 ≤8000 字）─► 模型看到结果
                                            └ 重启后从 storage.loadPendingJobs 补队列
@@ -1467,6 +1469,7 @@ async function runAgent(task: string, tools: Tool[], maxSteps = 20): Promise<str
 | 压缩三层 | [history-manager.ts:427-492](../domain/src/history-manager.ts#L427-L492) |
 | 工作记忆结构 | [anchor.ts](../domain/src/anchor.ts) |
 | 错误证据抽取 | [evidence.ts](../domain/src/evidence.ts) |
+| 后台任务结果服务 | [jobs/service.ts](../domain/src/jobs/service.ts) |
 | 增量上下文准备 | [history-manager.ts](../domain/src/history-manager.ts)（`prepareContext`） |
 | 历史回捞工具 | [history-lookup.ts:15-130](../domain/src/tools/history-lookup.ts#L15-L130) |
 | 会话侧建表 / 迁移 | [storage/sqlite.ts:38-119](../domain/src/storage/sqlite.ts#L38-L119) |

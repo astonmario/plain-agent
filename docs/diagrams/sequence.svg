@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="800" viewBox="0 0 940 800" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
+  <style>
+    text { paint-order: stroke; stroke: #ffffff; stroke-width: 2.5px; stroke-linejoin: round; }
+  </style>
+  <defs>
+    <marker id="call" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="ret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="940" height="800" fill="#ffffff"/>
+  <text x="24" y="34" font-size="17" font-weight="700" fill="#0f172a">一次真实任务的时序：读 package.json，两轮迭代结束</text>
+  <text x="24" y="56" font-size="12" fill="#64748b">实线 = 调用，虚线 = 返回；循环体每轮都重新发送完整 messages</text>
+
+  <!-- participants -->
+  <rect x="20" y="76" width="150" height="42" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="95" y="102" text-anchor="middle" font-size="13" font-weight="600" fill="#1e3a8a">用户 / 适配器</text>
+
+  <rect x="215" y="76" width="140" height="42" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="285" y="102" text-anchor="middle" font-size="13" font-weight="600" fill="#1e3a8a">PlainAgent</text>
+
+  <rect x="410" y="76" width="140" height="42" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="480" y="102" text-anchor="middle" font-size="13" font-weight="600" fill="#1e3a8a">agentLoop</text>
+
+  <rect x="600" y="76" width="120" height="42" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="660" y="102" text-anchor="middle" font-size="13" font-weight="600" fill="#1e3a8a">LLM</text>
+
+  <rect x="770" y="76" width="140" height="42" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="840" y="102" text-anchor="middle" font-size="13" font-weight="600" fill="#1e3a8a">工具</text>
+
+  <!-- lifelines -->
+  <line x1="95" y1="118" x2="95" y2="760" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 5"/>
+  <line x1="285" y1="118" x2="285" y2="760" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 5"/>
+  <line x1="480" y1="118" x2="480" y2="760" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 5"/>
+  <line x1="660" y1="118" x2="660" y2="760" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 5"/>
+  <line x1="840" y1="118" x2="840" y2="760" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="4 5"/>
+
+  <!-- 1 submit -->
+  <line x1="95" y1="148" x2="285" y2="148" stroke="#2563eb" stroke-width="1.8" marker-end="url(#call)"/>
+  <text x="188" y="141" text-anchor="middle" font-size="12" fill="#334155">submit(task)</text>
+
+  <!-- 2 agentLoop -->
+  <line x1="285" y1="200" x2="480" y2="200" stroke="#2563eb" stroke-width="1.8" marker-end="url(#call)"/>
+  <text x="380" y="193" text-anchor="middle" font-size="12" fill="#334155">agentLoop(task, messagesToSend, ctx, tools)</text>
+
+  <!-- iteration 1 frame -->
+  <rect x="400" y="220" width="512" height="220" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="6 4"/>
+  <text x="410" y="238" font-size="12" fill="#475569">loop · 迭代 1（i = 1）</text>
+
+  <line x1="480" y1="262" x2="660" y2="262" stroke="#2563eb" stroke-width="1.8" marker-end="url(#call)"/>
+  <text x="568" y="255" text-anchor="middle" font-size="12" fill="#334155">① streamLLM(messages, toolSchemas)</text>
+
+  <line x1="660" y1="296" x2="480" y2="296" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ret)"/>
+  <text x="572" y="289" text-anchor="middle" font-size="12" fill="#334155">text_delta … + tool_calls[read_file]</text>
+
+  <line x1="480" y1="346" x2="840" y2="346" stroke="#2563eb" stroke-width="1.8" marker-end="url(#call)"/>
+  <text x="658" y="339" text-anchor="middle" font-size="12" fill="#334155">② tool_start / handler(args)</text>
+
+  <line x1="840" y1="382" x2="480" y2="382" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ret)"/>
+  <text x="662" y="375" text-anchor="middle" font-size="12" fill="#334155">③ tool_result（字符串）</text>
+
+  <text x="402" y="460" font-size="11.5" fill="#64748b">④ assistant 与 tool 消息按顺序入历史</text>
+  <text x="402" y="476" font-size="11.5" fill="#64748b">tool 必须与 tool_call 一一对应，缺一条下一轮就会被 API 拒绝。</text>
+
+  <!-- iteration 2 frame -->
+  <rect x="400" y="490" width="512" height="110" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="6 4"/>
+  <text x="410" y="508" font-size="12" fill="#475569">loop · 迭代 2（i = 2）</text>
+
+  <line x1="480" y1="536" x2="660" y2="536" stroke="#2563eb" stroke-width="1.8" marker-end="url(#call)"/>
+  <text x="568" y="529" text-anchor="middle" font-size="12" fill="#334155">⑤ streamLLM(messages)</text>
+
+  <line x1="660" y1="570" x2="480" y2="570" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ret)"/>
+  <text x="572" y="563" text-anchor="middle" font-size="12" fill="#334155">纯文本最终回答（无 tool_calls）</text>
+
+  <!-- return -->
+  <line x1="480" y1="620" x2="285" y2="620" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ret)"/>
+  <text x="384" y="613" text-anchor="middle" font-size="12" fill="#334155">return { result, stopReason: 'completed' }</text>
+
+  <!-- persist note -->
+  <line x1="285" y1="676" x2="320" y2="676" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 4"/>
+  <rect x="320" y="650" width="240" height="52" rx="6" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="332" y="670" font-size="11.5" fill="#78350f">saveMessage × N（按长度差同步）<tspan x="332" dy="17">saveEvent（text_delta 除外）</tspan></text>
+
+  <!-- done -->
+  <line x1="285" y1="720" x2="95" y2="720" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#ret)"/>
+  <text x="190" y="713" text-anchor="middle" font-size="12" fill="#334155">done 事件 + 结果文本</text>
+
+  <text x="24" y="772" font-size="11.5" fill="#64748b">注：Chat Completions 是无状态的——每轮都把完整 messages 重新发一遍；循环的职责就是把「世界的新信息」翻译成消息再喂回去。</text>
+</svg>

@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="960" viewBox="0 0 1220 960" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
+  <style>
+    .hdr { font-family: "Segoe UI","Microsoft YaHei",sans-serif; font-size: 13px; font-weight: 700; }
+    .fld { font-family: Consolas,"Courier New",monospace; font-size: 11.5px; fill: #0f172a; }
+    .typ { font-family: Consolas,"Courier New",monospace; font-size: 10.5px; fill: #64748b; }
+    .pk   { fill: #b45309; font-weight: 700; }
+    .fk   { fill: #4338ca; font-weight: 700; }
+    .rel  { font-family: "Segoe UI","Microsoft YaHei",sans-serif; font-size: 10.5px; fill: #475569; }
+  </style>
+  <defs>
+    <marker id="erw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="erw2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1220" height="960" fill="#ffffff"/>
+  <text x="40" y="26" font-size="16" font-weight="700" fill="#0f172a">plain-agent 持久化 ER 图（SQLite · 9 张表）</text>
+
+  <!-- ================= sessions ================= -->
+  <rect x="40" y="340" width="280" height="194" rx="6" fill="#ffffff"/>
+  <rect x="40" y="340" width="280" height="32" rx="6" fill="#dbeafe"/>
+  <rect x="40" y="364" width="280" height="8" fill="#dbeafe"/>
+  <rect x="40" y="340" width="280" height="194" rx="6" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+  <text class="hdr" x="52" y="361" fill="#1e3a8a">sessions</text>
+  <text class="fld" x="52" y="390"><tspan class="pk">PK</tspan><tspan x="80">id</tspan></text><text class="typ" x="308" y="390" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="412">title</text><text class="typ" x="308" y="412" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="434">status</text><text class="typ" x="308" y="434" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="456">workspace</text><text class="typ" x="308" y="456" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="478">preferences_json</text><text class="typ" x="308" y="478" text-anchor="end">TEXT·JSON</text>
+  <text class="fld" x="80" y="500">created_at</text><text class="typ" x="308" y="500" text-anchor="end">INTEGER</text>
+  <text class="fld" x="80" y="522">updated_at</text><text class="typ" x="308" y="522" text-anchor="end">INTEGER</text>
+
+  <!-- ================= events ================= -->
+  <rect x="40" y="50" width="280" height="150" rx="6" fill="#ffffff"/>
+  <rect x="40" y="50" width="280" height="32" rx="6" fill="#dbeafe"/>
+  <rect x="40" y="74" width="280" height="8" fill="#dbeafe"/>
+  <rect x="40" y="50" width="280" height="150" rx="6" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+  <text class="hdr" x="52" y="71" fill="#1e3a8a">events</text>
+  <text class="fld" x="52" y="100"><tspan class="pk">PK</tspan><tspan x="80">id</tspan></text><text class="typ" x="308" y="100" text-anchor="end">INTEGER</text>
+  <text class="fld" x="52" y="122"><tspan class="fk">FK</tspan><tspan x="80">session_id</tspan></text><text class="typ" x="308" y="122" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="144">type</text><text class="typ" x="308" y="144" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="166">data</text><text class="typ" x="308" y="166" text-anchor="end">TEXT·JSON</text>
+  <text class="fld" x="80" y="188">created_at</text><text class="typ" x="308" y="188" text-anchor="end">INTEGER</text>
+
+  <!-- ================= messages ================= -->
+  <rect x="380" y="50" width="320" height="194" rx="6" fill="#ffffff"/>
+  <rect x="380" y="50" width="320" height="32" rx="6" fill="#dbeafe"/>
+  <rect x="380" y="74" width="320" height="8" fill="#dbeafe"/>
+  <rect x="380" y="50" width="320" height="194" rx="6" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+  <text class="hdr" x="392" y="71" fill="#1e3a8a">messages</text>
+  <text class="fld" x="392" y="100"><tspan class="pk">PK</tspan><tspan x="420">id</tspan></text><text class="typ" x="688" y="100" text-anchor="end">INTEGER</text>
+  <text class="fld" x="392" y="122"><tspan class="fk">FK</tspan><tspan x="420">session_id</tspan></text><text class="typ" x="688" y="122" text-anchor="end">TEXT</text>
+  <text class="fld" x="420" y="144">task_id</text><text class="typ" x="688" y="144" text-anchor="end">TEXT NULL</text>
+  <text class="fld" x="420" y="166">role</text><text class="typ" x="688" y="166" text-anchor="end">TEXT</text>
+  <text class="fld" x="420" y="188">content</text><text class="typ" x="688" y="188" text-anchor="end">TEXT</text>
+  <text class="fld" x="420" y="210">tool_calls</text><text class="typ" x="688" y="210" text-anchor="end">TEXT·JSON</text>
+  <text class="fld" x="420" y="232">created_at</text><text class="typ" x="688" y="232" text-anchor="end">INTEGER</text>
+
+  <!-- ================= jobs ================= -->
+  <rect x="40" y="610" width="280" height="194" rx="6" fill="#ffffff"/>
+  <rect x="40" y="610" width="280" height="32" rx="6" fill="#dbeafe"/>
+  <rect x="40" y="634" width="280" height="8" fill="#dbeafe"/>
+  <rect x="40" y="610" width="280" height="194" rx="6" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+  <text class="hdr" x="52" y="631" fill="#1e3a8a">jobs</text>
+  <text class="fld" x="52" y="660"><tspan class="pk">PK</tspan><tspan x="80">id</tspan></text><text class="typ" x="308" y="660" text-anchor="end">TEXT</text>
+  <text class="fld" x="52" y="682"><tspan class="fk">FK</tspan><tspan x="80">session_id</tspan></text><text class="typ" x="308" y="682" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="704">command</text><text class="typ" x="308" y="704" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="726">status</text><text class="typ" x="308" y="726" text-anchor="end">TEXT</text>
+  <text class="fld" x="80" y="748">exit_code</text><text class="typ" x="308" y="748" text-anchor="end">INTEGER</text>
+  <text class="fld" x="80" y="770">consumed_at</text><text class="typ" x="308" y="770" text-anchor="end">INTEGER</text>
+  <text class="fld" x="80" y="792">started_at / finished_at</text><text class="typ" x="308" y="792" text-anchor="end">INTEGER</text>
+
+  <!-- ================= tasks ================= -->
+  <rect x="430" y="340" width="330" height="260" rx="6" fill="#ffffff"/>
+  <rect x="430" y="340" width="330" height="32" rx="6" fill="#ede9fe"/>
+  <rect x="430" y="364" width="330" height="8" fill="#ede9fe"/>
+  <rect x="430" y="340" width="330" height="260" rx="6" fill="none" stroke="#7c3aed" stroke-width="1.6"/>
+  <text class="hdr" x="442" y="361" fill="#5b21b6">tasks</text>
+  <text class="fld" x="442" y="390"><tspan class="pk">PK</tspan><tspan x="470">id</tspan></text><text class="typ" x="748" y="390" text-anchor="end">TEXT</text>
+  <text class="fld" x="470" y="412">parent_id</text><text class="typ" x="748" y="412" text-anchor="end">TEXT·self</text>
+  <text class="fld" x="470" y="434">root_id</text><text class="typ" x="748" y="434" text-anchor="end">TEXT</text>
+  <text class="fld" x="442" y="456"><tspan class="fk">FK</tspan><tspan x="470">session_id</tspan></text><text class="typ" x="748" y="456" text-anchor="end">TEXT</text>
+  <text class="fld" x="470" y="478">status</text><text class="typ" x="748" y="478" text-anchor="end">TEXT</text>
+  <text class="fld" x="470" y="500">attempt / max_attempts</text><text class="typ" x="748" y="500" text-anchor="end">INTEGER</text>
+  <text class="fld" x="470" y="522">checkpoint_id</text><text class="typ" x="748" y="522" text-anchor="end">TEXT</text>
+  <text class="fld" x="470" y="544">delegation_json</text><text class="typ" x="748" y="544" text-anchor="end">TEXT·JSON</text>
+  <text class="fld" x="470" y="566">result_json</text><text class="typ" x="748" y="566" text-anchor="end">TEXT·JSON</text>
+  <text class="fld" x="470" y="588">lease_owner / lease_until</text><text class="typ" x="748" y="588" text-anchor="end">TEXT/INT</text>
+
+  <!-- ================= task_events ================= -->
+  <rect x="850" y="50" width="310" height="150" rx="6" fill="#ffffff"/>
+  <rect x="850" y="50" width="310" height="32" rx="6" fill="#cffafe"/>
+  <rect x="850" y="74" width="310" height="8" fill="#cffafe"/>
+  <rect x="850" y="50" width="310" height="150" rx="6" fill="none" stroke="#0891b2" stroke-width="1.6"/>
+  <text class="hdr" x="862" y="71" fill="#155e75">task_events</text>
+  <text class="fld" x="862" y="100"><tspan class="pk">PK</tspan><tspan x="890">seq</tspan></text><text class="typ" x="1148" y="100" text-anchor="end">INTEGER</text>
+  <text class="fld" x="862" y="122"><tspan class="fk">FK</tspan><tspan x="890">task_id</tspan></text><text class="typ" x="1148" y="122" text-anchor="end">TEXT</text>
+  <text class="fld" x="890" y="144">type</text><text class="typ" x="1148" y="144" text-anchor="end">TEXT</text>
+  <text class="fld" x="890" y="166">data</text><text class="typ" x="1148" y="166" text-anchor="end">TEXT·JSON</text>
+  <text class="fld" x="890" y="188">created_at</text><text class="typ" x="1148" y="188" text-anchor="end">INTEGER</text>
+
+  <!-- ================= task_checkpoints ================= -->
+  <rect x="850" y="235" width="310" height="172" rx="6" fill="#ffffff"/>
+  <rect x="850" y="235" width="310" height="32" rx="6" fill="#cffafe"/>
+  <rect x="850" y="259" width="310" height="8" fill="#cffafe"/>
+  <rect x="850" y="235" width="310" height="172" rx="6" fill="none" stroke="#0891b2" stroke-width="1.6"/>
+  <text class="hdr" x="862" y="256" fill="#155e75">task_checkpoints</text>
+  <text class="fld" x="862" y="285"><tspan class="pk">PK</tspan><tspan x="890">id</tspan></text><text class="typ" x="1148" y="285" text-anchor="end">TEXT</text>
+  <text class="fld" x="862" y="307"><tspan class="fk">FK</tspan><tspan x="890">task_id</tspan></text><text class="typ" x="1148" y="307" text-anchor="end">TEXT</text>
+  <text class="fld" x="890" y="329">iteration</text><text class="typ" x="1148" y="329" text-anchor="end">INTEGER</text>
+  <text class="fld" x="890" y="351">transcript_cursor</text><text class="typ" x="1148" y="351" text-anchor="end">INTEGER</text>
+  <text class="fld" x="890" y="373">state_json</text><text class="typ" x="1148" y="373" text-anchor="end">TEXT·JSON</text>
+  <text class="fld" x="890" y="395">summary</text><text class="typ" x="1148" y="395" text-anchor="end">TEXT</text>
+
+  <!-- ================= task_verifications ================= -->
+  <rect x="850" y="460" width="310" height="172" rx="6" fill="#ffffff"/>
+  <rect x="850" y="460" width="310" height="32" rx="6" fill="#fef3c7"/>
+  <rect x="850" y="484" width="310" height="8" fill="#fef3c7"/>
+  <rect x="850" y="460" width="310" height="172" rx="6" fill="none" stroke="#d97706" stroke-width="1.6"/>
+  <text class="hdr" x="862" y="481" fill="#92400e">task_verifications</text>
+  <text class="fld" x="862" y="510"><tspan class="pk">PK</tspan><tspan x="890">id</tspan></text><text class="typ" x="1148" y="510" text-anchor="end">TEXT</text>
+  <text class="fld" x="862" y="532"><tspan class="fk">FK</tspan><tspan x="890">task_id</tspan></text><text class="typ" x="1148" y="532" text-anchor="end">TEXT</text>
+  <text class="fld" x="890" y="554">attempt</text><text class="typ" x="1148" y="554" text-anchor="end">INTEGER</text>
+  <text class="fld" x="890" y="576">status</text><text class="typ" x="1148" y="576" text-anchor="end">TEXT</text>
+  <text class="fld" x="890" y="598">changed_files_json</text><text class="typ" x="1148" y="598" text-anchor="end">TEXT·JSON</text>
+  <text class="fld" x="890" y="620">diff_hash</text><text class="typ" x="1148" y="620" text-anchor="end">TEXT</text>
+
+  <!-- ================= task_verification_checks ================= -->
+  <rect x="850" y="690" width="310" height="194" rx="6" fill="#ffffff"/>
+  <rect x="850" y="690" width="310" height="32" rx="6" fill="#fef3c7"/>
+  <rect x="850" y="714" width="310" height="8" fill="#fef3c7"/>
+  <rect x="850" y="690" width="310" height="194" rx="6" fill="none" stroke="#d97706" stroke-width="1.6"/>
+  <text class="hdr" x="862" y="711" fill="#92400e">task_verification_checks</text>
+  <text class="fld" x="862" y="740"><tspan class="pk">PK</tspan><tspan x="890">verification_id</tspan></text><text class="typ" x="1148" y="740" text-anchor="end">TEXT FK</text>
+  <text class="fld" x="862" y="762"><tspan class="pk">PK</tspan><tspan x="890">idx</tspan></text><text class="typ" x="1148" y="762" text-anchor="end">INTEGER</text>
+  <text class="fld" x="890" y="784">name</text><text class="typ" x="1148" y="784" text-anchor="end">TEXT</text>
+  <text class="fld" x="890" y="806">kind</text><text class="typ" x="1148" y="806" text-anchor="end">TEXT</text>
+  <text class="fld" x="890" y="828">status</text><text class="typ" x="1148" y="828" text-anchor="end">TEXT</text>
+  <text class="fld" x="890" y="850">exit_code</text><text class="typ" x="1148" y="850" text-anchor="end">INTEGER</text>
+  <text class="fld" x="890" y="872">output_tail</text><text class="typ" x="1148" y="872" text-anchor="end">TEXT</text>
+
+  <!-- ================= relationships ================= -->
+  <path d="M100,340 V280 H350 V150 H380" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="300" y="274">1:N</text>
+
+  <path d="M80,340 V200" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="88" y="222">1:N</text>
+
+  <path d="M210,534 V610" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="218" y="582">1:N</text>
+
+  <path d="M320,460 H370 V490 H430" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="382" y="482">1:N</text>
+
+  <path d="M540,244 V340" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#erw2)"/>
+  <text class="rel" x="548" y="300">task_id · N:1（无外键）</text>
+
+  <path d="M760,410 H800 V125 H850" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="810" y="118">1:N</text>
+
+  <path d="M760,460 H815 V320 H850" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="822" y="313">1:N</text>
+
+  <path d="M760,540 H850" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="800" y="533">1:N</text>
+
+  <path d="M1005,632 V690" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="1012" y="664">1:N</text>
+
+  <path d="M560,600 V638 H640 V600" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="548" y="658">parent_id（自引用 1:N）</text>
+
+  <!-- ================= legend ================= -->
+  <line x1="40" y1="930" x2="80" y2="930" stroke="#475569" stroke-width="1.6" marker-end="url(#erw)"/>
+  <text class="rel" x="90" y="934">外键 1:N</text>
+  <line x1="200" y1="930" x2="240" y2="930" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#erw2)"/>
+  <text class="rel" x="250" y="934">逻辑关联（无外键）</text>
+  <text class="rel" x="450" y="934">PK 主键 · FK 外键 · TEXT·JSON = TEXT 存 JSON</text>
+  <text class="rel" x="820" y="934">注：system 消息不落库；task_id 只是筛选维度</text>
+</svg>

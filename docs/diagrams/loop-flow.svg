@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1180" viewBox="0 0 900 1180" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
+  <style>
+    text { paint-order: stroke; stroke: #ffffff; stroke-width: 2.5px; stroke-linejoin: round; }
+  </style>
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <marker id="arw2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="900" height="1180" fill="#ffffff"/>
+
+  <text x="24" y="34" font-size="17" font-weight="700" fill="#0f172a">Agent 主循环（ReAct）：一次任务从进入循环到退出</text>
+  <text x="24" y="56" font-size="12" fill="#64748b">plain-agent · domain/src/loop.ts · agentLoop() · 绿色=正常结束，红色=中断结束</text>
+
+  <!-- N1 submit -->
+  <rect x="330" y="80" width="240" height="44" rx="22" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="430" y="108" text-anchor="middle" font-size="14" fill="#065f46">submit(task)</text>
+
+  <!-- N2 assemble -->
+  <rect x="270" y="152" width="320" height="60" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="176" text-anchor="middle" font-size="13.5" fill="#0f172a">组装 messagesToSend<tspan x="430" dy="21" font-size="12" fill="#475569">压缩 / 技能目录 / 会话偏好</tspan></text>
+
+  <!-- N3 agentLoop -->
+  <rect x="270" y="240" width="320" height="44" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="268" text-anchor="middle" font-size="13.5" fill="#0f172a">agentLoop：追加 user 消息</text>
+
+  <!-- D1 aborted -->
+  <polygon points="430,302 562,346 430,390 298,346" fill="#fff7ed" stroke="#d97706" stroke-width="1.6"/>
+  <text x="430" y="351" text-anchor="middle" font-size="13" fill="#7c2d12">signal.aborted ?</text>
+
+  <!-- N5 iteration -->
+  <rect x="270" y="412" width="320" height="44" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="440" text-anchor="middle" font-size="13.5" fill="#0f172a">iteration++ ；emit iteration / thinking</text>
+
+  <!-- N6 stream -->
+  <rect x="250" y="484" width="360" height="64" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="508" text-anchor="middle" font-size="13.5" fill="#0f172a">streamLLM：SSE 逐块读取<tspan x="430" dy="21" font-size="12" fill="#475569">文本 → text_delta；tool_calls → 累加器</tspan></text>
+
+  <!-- D2 tool_calls -->
+  <polygon points="430,566 562,610 430,654 298,610" fill="#fff7ed" stroke="#d97706" stroke-width="1.6"/>
+  <text x="430" y="615" text-anchor="middle" font-size="13" fill="#7c2d12">有 tool_calls ?</text>
+
+  <!-- N8 assistant + checkpoint -->
+  <rect x="250" y="676" width="360" height="64" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="700" text-anchor="middle" font-size="13.5" fill="#0f172a">push assistant 消息<tspan x="430" dy="21" font-size="12" fill="#475569">onBoundary(after_llm) → 落 checkpoint</tspan></text>
+
+  <!-- N9 plan batches -->
+  <rect x="250" y="764" width="360" height="64" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="788" text-anchor="middle" font-size="13.5" fill="#0f172a">planBatches：把本轮调用切成批次<tspan x="430" dy="21" font-size="12" fill="#475569">连续只读 → 并发批；其余 → 独占批</tspan></text>
+
+  <!-- N10 execute -->
+  <rect x="250" y="852" width="360" height="64" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="876" text-anchor="middle" font-size="13.5" fill="#0f172a">逐批执行：批内 Promise.all 并发<tspan x="430" dy="21" font-size="12" fill="#475569">批间串行；每批开始前检查 aborted</tspan></text>
+
+  <!-- N11 backfill -->
+  <rect x="250" y="940" width="360" height="64" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="964" text-anchor="middle" font-size="13.5" fill="#0f172a">按 tool_calls 原顺序回填 tool 消息<tspan x="430" dy="21" font-size="12" fill="#475569">中断未执行的补「已取消」</tspan></text>
+
+  <!-- N12 after_tools -->
+  <rect x="250" y="1028" width="360" height="54" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="430" y="1060" text-anchor="middle" font-size="13.5" fill="#0f172a">onBoundary(after_tools) → 落 checkpoint</text>
+
+  <!-- terminal: stopped -->
+  <rect x="640" y="318" width="225" height="56" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.6"/>
+  <text x="752" y="341" text-anchor="middle" font-size="13" fill="#991b1b">emit stopped<tspan x="752" dy="19" font-size="12">return stopReason = stopped</tspan></text>
+
+  <!-- terminal: completed -->
+  <rect x="640" y="582" width="240" height="56" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="760" y="605" text-anchor="middle" font-size="13" fill="#065f46">emit assistant + done<tspan x="760" dy="19" font-size="12">return stopReason = completed</tspan></text>
+
+  <!-- note: SSE splitting -->
+  <line x1="610" y1="516" x2="636" y2="516" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 4"/>
+  <rect x="640" y="486" width="248" height="58" rx="6" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="652" y="506" font-size="11.5" fill="#78350f">同一 tool_call 的 id / 参数<tspan x="652" dy="17">可能被 SSE 切碎，按 index 归并</tspan></text>
+
+  <!-- note: concurrency -->
+  <line x1="610" y1="884" x2="636" y2="884" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 4"/>
+  <rect x="640" y="852" width="248" height="58" rx="6" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="652" y="872" font-size="11.5" fill="#78350f">并发前提：meta.concurrent<tspan x="652" dy="17">?? meta.readonly（默认 false）</tspan></text>
+
+  <!-- note: budget -->
+  <rect x="640" y="1028" width="248" height="72" rx="6" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="652" y="1048" font-size="11.5" fill="#78350f">预算耗尽（i+1 ≥ maxIterations）：<tspan x="652" dy="17">submit → max_iterations</tspan><tspan x="652" dy="17">runTurn → paused（每 turn ≤ 10 轮）</tspan></text>
+
+  <!-- edges -->
+  <line x1="430" y1="124" x2="430" y2="148" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <line x1="430" y1="212" x2="430" y2="236" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <line x1="430" y1="284" x2="430" y2="298" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <line x1="430" y1="390" x2="430" y2="408" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <text x="442" y="404" font-size="12" fill="#475569">否</text>
+
+  <line x1="562" y1="346" x2="636" y2="346" stroke="#dc2626" stroke-width="1.5" marker-end="url(#arw)"/>
+  <text x="586" y="338" font-size="12" fill="#991b1b">是</text>
+
+  <line x1="430" y1="456" x2="430" y2="480" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <line x1="430" y1="548" x2="430" y2="562" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+
+  <line x1="562" y1="610" x2="636" y2="610" stroke="#059669" stroke-width="1.5" marker-end="url(#arw)"/>
+  <text x="586" y="602" font-size="12" fill="#065f46">否</text>
+
+  <line x1="430" y1="654" x2="430" y2="672" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <text x="442" y="668" font-size="12" fill="#475569">是</text>
+
+  <line x1="430" y1="740" x2="430" y2="760" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <line x1="430" y1="828" x2="430" y2="848" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <line x1="430" y1="916" x2="430" y2="936" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <line x1="430" y1="1004" x2="430" y2="1024" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+
+  <!-- loop back -->
+  <path d="M430,1082 V1122 H180 V346 H296" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arw)"/>
+  <text x="168" y="700" text-anchor="middle" font-size="12" fill="#475569" transform="rotate(-90 168 700)">下一轮迭代（i + 1）</text>
+
+  <text x="24" y="1160" font-size="11.5" fill="#64748b">循环的每一处 aborted 检查都落在「可安全中断」的位置：要么尚未产生副作用，要么协议消息已经补齐。</text>
+</svg>

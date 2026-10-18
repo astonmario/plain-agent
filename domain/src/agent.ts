@@ -475,6 +475,7 @@ export class PlainAgent extends EventEmitter {
       permissionCheck: async (tool, args) => {
         return await this.checkPermission(tool, args); // 权限检查回调
       },
+      exemptToolResult: (callId) => this.historyManager.exemptToolResult(callId),
       jobs: this.jobs, // bash 后台任务注册表
       skills, // 可用技能注册表（use_skill / create_skill 用）
       subagentRuntime: this.subagentRuntime, // 子 Agent 运行时（spawn_subagent 等工具用）
@@ -831,6 +832,7 @@ export class PlainAgent extends EventEmitter {
       emitEvent: (event: AgentEvent) => this.emitEvent(event),
       storage: this.storage || undefined,
       permissionCheck: async (tool, args) => this.checkPermission(tool, args),
+      exemptToolResult: (callId) => this.historyManager.exemptToolResult(callId),
       jobs: this.jobs,
       skills,
       subagentRuntime: this.subagentRuntime,

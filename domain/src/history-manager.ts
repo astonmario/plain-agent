@@ -101,7 +101,8 @@ function detectContentType(content: string): 'log' | 'json' | 'code' | 'query-re
 function truncateContent(
   content: string,
   maxLength: number,
-  type: 'log' | 'json' | 'code' | 'query-result' | 'normal'
+  type: 'log' | 'json' | 'code' | 'query-result' | 'normal',
+  hint: { callId?: string; toolName?: string; lookupAvailable?: boolean } = {},
 ): string {
   if (content.length <= maxLength) {
     return content;
@@ -118,20 +119,57 @@ function truncateContent(
     normal: '内容',
   };
 
-  return `${truncated}\n\n[${typeDescriptions[type]}已截断，省略 ${remaining} 字符]`;
+  // 告诉模型怎么拿回全文；没有注册 lookup_history 时不写这个提示
+  let lookupHint = '';
+  if (hint.lookupAvailable !== false) {
+    if (hint.callId) {
+      lookupHint = `。需要全文请调用 lookup_history，参数 call_id="${hint.callId}"`;
+    } else if (hint.toolName) {
+      lookupHint = `。需要全文请调用 lookup_history，参数 tool_name="${hint.toolName}"`;
+    }
+  }
+
+  return `${truncated}\n\n[${typeDescriptions[type]}已截断，省略 ${remaining} 字符${lookupHint}]`;
 }
 
 /**
  * 第一层压缩：清理冗长的 tool output
+ *
+ * @param exemptCallIds 下一轮豁免截断的 tool call id（lookup_history 刚回捞的结果）
  */
-export function compressToolOutputs(messages: ChatMessage[], config: HistoryConfig = {}): ChatMessage[] {
+export function compressToolOutputs(
+  messages: ChatMessage[],
+  config: HistoryConfig = {},
+  exemptCallIds?: Set<string>,
+): ChatMessage[] {
   const cfg = { ...DEFAULT_CONFIG, ...config };
+
+  // 建立 callId -> 工具名 的映射，截断提示里可以直接给出 call_id
+  const toolNames = new Map<string, string>();
+  for (const msg of messages) {
+    if (msg.role === 'assistant' && msg.tool_calls) {
+      for (const call of msg.tool_calls) {
+        toolNames.set(call.id, call.function.name);
+      }
+    }
+  }
+
   const result: ChatMessage[] = [];
 
   for (const msg of messages) {
     if (msg.role === 'tool' && msg.content) {
+      // 刚被 lookup_history 回捞过的结果：本轮保留全文，豁免一次
+      if (msg.tool_call_id && exemptCallIds?.has(msg.tool_call_id)) {
+        result.push(msg);
+        continue;
+      }
+
       const type = detectContentType(msg.content);
-      const compressed = truncateContent(msg.content, cfg.maxToolOutputLength, type);
+      const compressed = truncateContent(msg.content, cfg.maxToolOutputLength, type, {
+        callId: msg.tool_call_id,
+        toolName: msg.tool_call_id ? toolNames.get(msg.tool_call_id) : undefined,
+        lookupAvailable: cfg.enabled,
+      });
 
       result.push({
         ...msg,
@@ -335,6 +373,8 @@ export class HistoryManager {
   private config: Required<HistoryConfig>;
   private compressionHistory: Array<{ level: number; timestamp: number }> = [];
   private trigger: CompressionTrigger;
+  /** 下一次 L1 压缩时豁免截断的 tool call id（一次性） */
+  private exemptCallIds = new Set<string>();
 
   constructor(config: HistoryConfig = {}) {
     this.config = { ...DEFAULT_CONFIG, ...config };
@@ -414,7 +454,8 @@ export class HistoryManager {
     const targetLevel = this.trigger.decideLevel(health);
 
     // 第一层：总是执行
-    compressed = compressToolOutputs(messages, this.config);
+    compressed = compressToolOutputs(messages, this.config, this.exemptCallIds);
+    this.exemptCallIds.clear();
     level = 1;
 
     // 如果需要更高层级
@@ -451,9 +492,19 @@ export class HistoryManager {
   }
 
   /**
+   * 让某次工具结果在下一轮 L1 压缩时豁免一次截断。
+   * 用于 lookup_history 刚回捞出来的完整内容。
+   */
+  exemptToolResult(callId: string): void {
+    if (callId) this.exemptCallIds.add(callId);
+  }
+
+  /**
    * 仅执行第一层压缩（快速，不需要 LLM）
    */
   compressQuick(messages: ChatMessage[]): ChatMessage[] {
-    return compressToolOutputs(messages, this.config);
+    const compressed = compressToolOutputs(messages, this.config, this.exemptCallIds);
+    this.exemptCallIds.clear();
+    return compressed;
   }
 }

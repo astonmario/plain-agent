@@ -124,6 +124,8 @@ export interface ToolContext {
   taskId?: string;
   /** Stable identity of the currently executing model tool call. */
   toolCallId?: string;
+  /** 让本次工具结果在下一轮 L1 压缩时豁免一次截断（用于回捞完整内容）。 */
+  exemptToolResult?: (callId: string) => void;
   emitEvent: (event: AgentEvent) => void;
   storage?: SessionStorage;
   permissionCheck?: (tool: Tool, args: any) => Promise<boolean>;

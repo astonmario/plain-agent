@@ -17,18 +17,22 @@ export function createHistoryLookupTool(
 ): Tool {
   return {
     name: 'lookup_history',
-    description: '查看被压缩的历史工具输出。当你看到工具输出被截断（如"[日志已截断，省略 N 字符]"），可以用这个工具查看完整内容。',
+    description: '查看被压缩或截断的工具输出原文。优先用 call_id 精确取某次调用；不知道 call_id 时，可用 tool_name（配合 search_text）找最近的几条。',
     schema: {
       type: 'function',
       function: {
         name: 'lookup_history',
-        description: '查看被压缩的历史工具输出完整内容',
+        description: '按 call_id 或工具名查看完整工具输出',
         parameters: {
           type: 'object',
           properties: {
+            call_id: {
+              type: 'string',
+              description: '工具调用 id（assistant.tool_calls[].id，推荐）',
+            },
             tool_name: {
               type: 'string',
-              description: '要查看输出的工具名称（如 read_file, bash）',
+              description: '工具名（如 read_file、bash）；没有 call_id 时使用',
             },
             search_text: {
               type: 'string',
@@ -36,64 +40,83 @@ export function createHistoryLookupTool(
             },
             max_results: {
               type: 'number',
-              description: '返回最多 N 个结果（默认 3）',
+              description: '返回最多 N 个结果（默认 3，最多 10）',
             }
           },
-          required: ['tool_name'],
         },
       },
     },
     handler: async (args, ctx: ToolContext) => {
-      const { tool_name, search_text, max_results = 3 } = args;
+      const callId = typeof args.call_id === 'string' ? args.call_id.trim() : '';
+      const toolName = typeof args.tool_name === 'string' ? args.tool_name.trim() : '';
+      const searchText = typeof args.search_text === 'string' ? args.search_text : '';
+      const requested = typeof args.max_results === 'number' ? Math.floor(args.max_results) : 3;
+      const maxResults = Math.min(Math.max(requested, 1), 10);
+
+      if (!callId && !toolName) {
+        return 'Error: 需要 call_id 或 tool_name 至少一个';
+      }
 
       const fullMessages = getFullMessages(ctx.taskId);
-      const results: Array<{ index: number; preview: string; full: string }> = [];
 
-      // 遍历历史消息，查找匹配的工具输出
+      // 先建立 callId -> 工具名 的索引，避免靠"前一条消息"猜配对
+      const callNames = new Map<string, string>();
+      for (const msg of fullMessages) {
+        if (msg.role === 'assistant' && msg.tool_calls) {
+          for (const call of msg.tool_calls) {
+            callNames.set(call.id, call.function.name);
+          }
+        }
+      }
+
+      const results: Array<{ index: number; callId?: string; tool: string; content: string }> = [];
+
       for (let i = 0; i < fullMessages.length; i++) {
         const msg = fullMessages[i];
 
-        // 检查是否是工具消息
         if (msg.role !== 'tool' || !msg.content) continue;
 
-        // 找到对应的 assistant 消息（包含 tool_calls）
-        const prevMsg = fullMessages[i - 1];
-        if (!prevMsg || prevMsg.role !== 'assistant' || !prevMsg.tool_calls) {
+        // 优先按 tool_call_id 精确配对；旧数据没有 id 时才回退到"前一条 assistant 只有一个调用"
+        let resolvedName = msg.tool_call_id ? callNames.get(msg.tool_call_id) : undefined;
+        if (!resolvedName) {
+          const prevMsg = fullMessages[i - 1];
+          if (prevMsg?.role === 'assistant' && prevMsg.tool_calls && prevMsg.tool_calls.length === 1) {
+            resolvedName = prevMsg.tool_calls[0].function.name;
+          }
+        }
+
+        if (callId) {
+          if (msg.tool_call_id !== callId) continue;
+        } else if (resolvedName !== toolName) {
           continue;
         }
 
-        // 检查工具名是否匹配
-        const toolCall = prevMsg.tool_calls.find(tc => tc.function.name === tool_name);
-        if (!toolCall) continue;
+        if (searchText && !msg.content.includes(searchText)) continue;
 
-        // 如果指定了搜索文本，检查是否包含
-        if (search_text && !msg.content.includes(search_text)) {
-          continue;
-        }
-
-        // 添加到结果
-        const preview = msg.content.slice(0, 200);
         results.push({
           index: i,
-          preview: preview + (msg.content.length > 200 ? '...' : ''),
-          full: msg.content,
+          callId: msg.tool_call_id,
+          tool: resolvedName || toolName || 'unknown',
+          content: msg.content,
         });
 
-        // 限制结果数量
-        if (results.length >= max_results) break;
+        if (results.length >= maxResults) break;
       }
 
       if (results.length === 0) {
-        return `未找到工具 "${tool_name}" 的输出${search_text ? `（包含 "${search_text}"）` : ''}`;
+        const target = callId ? `call_id="${callId}"` : `工具 "${toolName}"`;
+        return `未找到 ${target} 的工具输出${searchText ? `（包含 "${searchText}"）` : ''}`;
       }
 
-      // 格式化输出
+      // 这条回捞结果下一轮不再被 L1 截断（只豁免一次）
+      if (ctx.toolCallId) ctx.exemptToolResult?.(ctx.toolCallId);
+
       let output = `找到 ${results.length} 个匹配的工具输出：\n\n`;
 
       for (const result of results) {
-        output += `--- 历史消息 #${result.index} ---\n`;
-        output += `工具: ${tool_name}\n`;
-        output += `完整输出:\n${result.full}\n\n`;
+        const idPart = result.callId ? `，call_id=${result.callId}` : '';
+        output += `--- 历史消息 #${result.index}（tool=${result.tool}${idPart}）---\n`;
+        output += `完整输出:\n${result.content}\n\n`;
       }
 
       return output;

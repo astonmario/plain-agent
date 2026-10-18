@@ -24,6 +24,7 @@
     "dev": "tsx src/cliExample.ts",
     "typecheck": "tsc --noEmit",
     "test:history": "tsx test/test-history.ts",
+    "test:lookup": "tsx test/test-history-lookup.ts",
     "test:anchor": "tsx test/test-anchor.ts",
     "test:compression": "tsx test/test-smart-compression.ts",
     "test:mcp": "tsx test/test-mcp.ts",

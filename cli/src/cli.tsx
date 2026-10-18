@@ -126,7 +126,14 @@ const info = {
   project: process.cwd(),
 };
 
+const sessionAgents = new Map<string, PlainAgent>();
+
 function createAgent(sessionId?: string): PlainAgent {
+  if (sessionId) {
+    const existing = sessionAgents.get(sessionId);
+    if (existing) return existing;
+  }
+
   const llmConfig = {
     provider: 'openai' as const,
     apiKey: process.env.API_KEY!,
@@ -134,7 +141,7 @@ function createAgent(sessionId?: string): PlainAgent {
     baseUrl: info.baseUrl,
   };
 
-  return new PlainAgent({
+  const agent = new PlainAgent({
     llm: llmConfig,
     tools: [...getBuiltinTools(), ...mcpTools],
     enableSubagents: true,
@@ -157,6 +164,9 @@ function createAgent(sessionId?: string): PlainAgent {
       keepRecentMessages: 10,
     },
   });
+
+  sessionAgents.set(agent.getSessionId(), agent);
+  return agent;
 }
 
 const taskOrchestrator = new TaskOrchestrator({
@@ -231,10 +241,6 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
-  void taskOrchestrator.recover().catch((error) => {
-    console.error('Failed to recover persisted tasks:', error);
-  });
-
   let sessionId: string | undefined;
   const resumeId = flagValue('resume');
   const isContinue = argv.includes('--continue');
@@ -251,6 +257,7 @@ async function main(): Promise<void> {
   }
 
   let inkInstance: ReturnType<typeof render> | undefined;
+  let recovered = false;
   const startApp = (sid?: string, opts?: { echoHistory?: boolean }) => {
     if (inkInstance) {
       inkInstance.unmount();
@@ -263,13 +270,14 @@ async function main(): Promise<void> {
         submitTask={(agent, task) =>
           taskOrchestrator.run(agent.getSessionId(), task, undefined, agent, { verification })
         }
-        stopTask={(agent) => {
-          const activeIds = agent.getRunningTasks();
-          for (const taskId of activeIds) {
+        stopTask={(agent, taskId) => {
+          if (taskId) {
             void taskOrchestrator.cancel(taskId);
+          } else {
+            void taskOrchestrator.cancelSession(agent.getSessionId());
           }
           // 兜底：无论 orchestrator 是否接住，都直接中断 agent 的控制器（幂等）
-          agent.stop();
+          agent.stop(taskId);
         }}
         storage={storage}
         info={info}
@@ -277,16 +285,30 @@ async function main(): Promise<void> {
         echoHistory={opts?.echoHistory}
         onSwitchSession={(nextSid) => startApp(nextSid)}
         onClearScreen={() => startApp(sid, { echoHistory: false })}
+        onAgentReady={() => {
+          // 等 UI 订阅完事件再恢复，避免恢复任务的进度事件丢失
+          if (recovered) return;
+          recovered = true;
+          void taskOrchestrator.recover().catch((error) => {
+            console.error('Failed to recover persisted tasks:', error);
+          });
+        }}
+        onAgentDestroy={(destroyedSessionId) => {
+          sessionAgents.delete(destroyedSessionId);
+        }}
       />,
     );
   };
   startApp(sessionId);
 
   // 清理 MCP 连接（进程退出时）
-  process.on('exit', () => {
+  const shutdown = () => {
+    taskOrchestrator.shutdown();
     void mcpCleanup?.();
-  });
+  };
+  process.on('exit', shutdown);
   process.on('SIGINT', async () => {
+    taskOrchestrator.shutdown();
     await mcpCleanup?.();
     process.exit(0);
   });

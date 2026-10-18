@@ -45,6 +45,10 @@ interface AppProps {
   onSwitchSession: (sessionId?: string) => void;
   /** cli 层擦屏重建（保留会话，清空消息显示） */
   onClearScreen: () => void;
+  /** agent 已完成事件订阅，可以安全启动任务恢复 */
+  onAgentReady?: (agent: PlainAgent) => void;
+  /** agent 销毁时通知 cli 层清理缓存 */
+  onAgentDestroy?: (sessionId: string) => void;
 }
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s);
@@ -235,6 +239,7 @@ export default function App(props: AppProps) {
       const agent = await props.createAgent(props.sessionId);
       if (cancelled) {
         agent.destroy();
+        props.onAgentDestroy?.(agent.getSessionId());
         return;
       }
       agentRef.current = agent;
@@ -269,6 +274,7 @@ export default function App(props: AppProps) {
         );
       }
       refreshUsage();
+      props.onAgentReady?.(agent);
     })().catch((err) => {
       if (!cancelled) {
         addMessage(MessageType.ERROR, `初始化 agent 失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -281,6 +287,7 @@ export default function App(props: AppProps) {
       if (agent) {
         agent.off('event', handler);
         agent.destroy();
+        props.onAgentDestroy?.(agent.getSessionId());
         agentRef.current = null;
       }
     };

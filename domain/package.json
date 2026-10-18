@@ -31,6 +31,7 @@
     "test:compression": "tsx test/test-smart-compression.ts",
     "test:mcp": "tsx test/test-mcp.ts",
     "test:jobs": "tsx test/test-job-persistence.ts",
+    "test:job-service": "tsx test/test-background-job-service.ts",
     "test:logfile": "tsx test/test-job-logfile.ts",
     "test:loop": "tsx test/test-loop.ts",
     "test:tasks": "tsx test/test-task-store.ts && tsx test/test-task-orchestrator.ts && tsx test/test-task-recovery.ts && tsx test/test-task-transcript.ts && tsx test/test-task-checkpoint.ts && tsx test/test-task-resume.ts && tsx test/test-task-verification.ts && tsx test/test-task-verification-crash.ts",

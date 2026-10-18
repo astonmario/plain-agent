@@ -57,6 +57,8 @@ export {
   installRemoteSkill,
 } from './skill-discovery';
 export { HistoryManager, estimateTokens } from './history-manager';
+export { BackgroundJobService } from './jobs/service';
+export type { PendingJobResult } from './jobs/service';
 export {
   formatTokenCount,
   formatUsagePercent,

@@ -23,6 +23,8 @@
     "test:anchor-persist": "pnpm --filter @plain-agent/domain test:anchor-persist",
     "test:agent-anchor": "pnpm --filter @plain-agent/domain test:agent-anchor",
     "test:compression": "pnpm --filter @plain-agent/domain test:compression",
+    "test:jobs": "pnpm --filter @plain-agent/domain test:jobs",
+    "test:job-service": "pnpm --filter @plain-agent/domain test:job-service",
     "test:subagent": "pnpm --filter @plain-agent/domain test:subagent",
     "test:tasks": "pnpm --filter @plain-agent/domain test:tasks",
     "test:subagent:e2e": "pnpm --filter @plain-agent/domain test:subagent:e2e"

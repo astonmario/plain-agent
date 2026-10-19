@@ -6,6 +6,7 @@
 import type { TaskStore } from './tasks/store';
 import type { SessionPreferences } from './session-preferences';
 import type { AnchorSnapshot } from './anchor';
+import type { PathGuard, PathPolicy } from './tools/path-guard';
 
 // ============ LLM 相关类型 ============
 
@@ -35,26 +36,40 @@ export interface LLMConfig {
 
 // ============ Agent 事件类型 ============
 
-export type AgentEvent =
-  | { type: 'user'; message: string; timestamp: number }
-  | { type: 'task-start'; taskId: string; task: string; timestamp: number }
-  | { type: 'task-end'; taskId: string; timestamp: number }
-  | { type: 'iteration'; index: number; timestamp: number }
-  | { type: 'thinking'; content: string; timestamp: number }
-  /** callId = LLM 返回的 tool_call.id；同一轮工具可能并发执行，界面应按 callId 配对 start/result */
-  | { type: 'tool_start'; tool: string; args: any; callId?: string; timestamp: number }
-  | { type: 'tool_result'; tool: string; result: string; duration: number; callId?: string; timestamp: number }
-  | { type: 'text_delta'; delta: string; timestamp: number }
-  | { type: 'assistant'; message: string; timestamp: number }
-  | { type: 'error'; error: SerializedError; timestamp: number }
-  | { type: 'done'; result: string; timestamp: number }
-  | { type: 'stopped'; timestamp: number }
-  | { type: 'compression'; level: 1 | 2 | 3; tokensBefore: number; tokensAfter: number; timestamp: number }
-  | { type: 'session-warning'; reason: 'too-long' | 'frequent-compression'; suggestion: string; timestamp: number }
-  | { type: 'interaction'; id: string; questions: InteractionQuestion[]; timestamp: number }
-  | { type: 'subagent-created'; runId: string; task: string; depth: number; timestamp: number }
-  | { type: 'subagent-progress'; runId: string; message: string; timestamp: number }
-  | { type: 'subagent-completed'; runId: string; status: 'completed' | 'failed' | 'cancelled' | 'timeout'; output?: string; timestamp: number };
+export interface AgentEventMeta {
+  timestamp: number;
+  /** 一次 Runtime 提交对应一个 traceId，所有派生事件共享 */
+  traceId?: string;
+  /** 子步骤标识（预留：工具/LLM 调用） */
+  spanId?: string;
+  /** 关联的任务 ID */
+  taskId?: string;
+  /** 同一 trace 内递增序号 */
+  seq?: number;
+}
+
+export type AgentEvent = AgentEventMeta &
+  (
+    | { type: 'user'; message: string }
+    | { type: 'task-start'; taskId: string; task: string }
+    | { type: 'task-end'; taskId: string }
+    | { type: 'iteration'; index: number }
+    | { type: 'thinking'; content: string }
+    /** callId = LLM 返回的 tool_call.id；同一轮工具可能并发执行，界面应按 callId 配对 start/result */
+    | { type: 'tool_start'; tool: string; args: any; callId?: string }
+    | { type: 'tool_result'; tool: string; result: string; duration: number; callId?: string }
+    | { type: 'text_delta'; delta: string }
+    | { type: 'assistant'; message: string }
+    | { type: 'error'; error: SerializedError }
+    | { type: 'done'; result: string }
+    | { type: 'stopped' }
+    | { type: 'compression'; level: 1 | 2 | 3; tokensBefore: number; tokensAfter: number }
+    | { type: 'session-warning'; reason: 'too-long' | 'frequent-compression'; suggestion: string }
+    | { type: 'interaction'; id: string; questions: InteractionQuestion[] }
+    | { type: 'subagent-created'; runId: string; task: string; depth: number }
+    | { type: 'subagent-progress'; runId: string; message: string }
+    | { type: 'subagent-completed'; runId: string; status: 'completed' | 'failed' | 'cancelled' | 'timeout'; output?: string }
+  );
 
 /** ask_question 工具的单个问题 */
 export interface InteractionQuestion {
@@ -136,6 +151,10 @@ export interface ToolContext {
   gitBashPath?: string;
   /** 可用技能注册表（agent 每次提交任务时构建；use_skill 用） */
   skills?: Map<string, SkillEntry>;
+  /** 工作区根：文件工具的默认基准与写边界 */
+  workspaceRoot?: string;
+  /** 路径守卫；存在时文件工具必须通过它校验读写边界 */
+  pathGuard?: PathGuard;
   /** 子 Agent 运行时（SubagentRuntime）；undefined = 子 Agent 不可用 */
   subagentRuntime?: any;
 }
@@ -255,6 +274,12 @@ export interface AgentConfig {
    * 使并发与递归深度全局统一计算）。优先于 enableSubagents。
    */
   subagentRuntime?: any;
+  /** 固定 traceId（默认自动生成） */
+  traceId?: string;
+  /** 工作区根；函数形式支持会话切换后动态取值 */
+  workspaceRoot?: string | (() => string);
+  /** 路径策略；默认读 workspace + home，写仅 workspace */
+  pathPolicy?: PathPolicy;
 }
 
 // ============ 消息历史管理配置 ============

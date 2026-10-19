@@ -208,6 +208,8 @@ export class AgentService {
       sessionId,
       permissionMode: this.settings.permissionMode,
       maxIterations: 150,
+      // 文件工具的默认基准与写边界；会话切换后动态取值
+      workspaceRoot: () => this.currentWorkspace?.path ?? this.defaultWorkspacePath(),
       historyManagement: {
         enabled: true,
         maxTokens: 200_000,

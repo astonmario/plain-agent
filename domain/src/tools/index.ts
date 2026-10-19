@@ -3,6 +3,8 @@
  */
 
 export type { Tool, ToolSchema, ToolContext, ToolMeta } from '../types';
+export { PathGuard, PathViolationError } from './path-guard';
+export type { PathPolicy } from './path-guard';
 
 // 内置工具
 export { readFileTool, writeFileTool, editFileTool, applyEdit } from './file';

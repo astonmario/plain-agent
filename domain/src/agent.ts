@@ -17,6 +17,8 @@
 
 import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
+import { homedir } from 'os';
+import { resolve } from 'path';
 import { agentLoop } from './loop';
 import type { AgentLoopBoundary, AgentLoopOptions } from './loop';
 import { HistoryManager } from './history-manager';
@@ -37,6 +39,9 @@ import type {
   PermissionContext
 } from './types';
 import type { TaskCheckpoint, TaskStore } from './tasks';
+import type { AgentRuntime } from './runtime/types';
+import { stampEvent } from './runtime/event-meta';
+import { PathGuard } from './tools/path-guard';
 
 export interface AgentTurnResult {
   status: 'paused' | 'completed' | 'waiting_child' | 'waiting_user' | 'blocked' | 'failed';
@@ -55,7 +60,12 @@ interface TaskExecutionContext {
   checkpointId?: string;
 }
 
-export class PlainAgent extends EventEmitter {
+export class PlainAgent extends EventEmitter implements AgentRuntime {
+  /** 一次 Runtime 提交的追踪 ID，所有事件共享 */
+  readonly traceId: string;
+  private eventSeq = 0;
+  /** 工作区根：字符串或动态取值函数（会话切换后可变化） */
+  private readonly workspaceRootOption?: string | (() => string);
   // 任务控制器映射：taskId -> AbortController
   // 用于多任务并发管理，每个任务有独立的取消控制
   private taskControllers = new Map<string, AbortController>();
@@ -117,6 +127,8 @@ export class PlainAgent extends EventEmitter {
     applyProxyConfig();
 
     this.config = config;
+    this.traceId = config.traceId || randomUUID();
+    this.workspaceRootOption = config.workspaceRoot;
     // 基础工具快照：下面会追加绑定本会话的工具（历史追溯等），子 Agent 只能继承快照
     const baseTools = config.tools;
     this.storage = config.storage || null;
@@ -395,11 +407,13 @@ export class PlainAgent extends EventEmitter {
     // 构建工具上下文
     // 技能每任务重新扫描：新建/修改的技能下一条任务即可用
     const skills = discoverSkills(process.cwd());
+    const workspaceRoot = this.currentWorkspaceRoot();
+    const pathGuard = this.createPathGuard(workspaceRoot);
     const ctx: ToolContext = {
       signal: abortController.signal, // 用于取消任务执行
       sessionId: this.sessionId,
       taskId: id,
-      emitEvent: (event: AgentEvent) => this.emitEvent(event), // 事件发射器
+      emitEvent: (event: AgentEvent) => this.emitForTask(id, event), // 事件发射器
       storage: this.storage || undefined,
       permissionCheck: async (tool, args) => {
         return await this.checkPermission(tool, args); // 权限检查回调
@@ -408,6 +422,8 @@ export class PlainAgent extends EventEmitter {
       jobs: this.jobService.registry, // bash 后台任务注册表
       skills, // 可用技能注册表（use_skill / create_skill 用）
       subagentRuntime: this.subagentRuntime, // 子 Agent 运行时（spawn_subagent 等工具用）
+      workspaceRoot,
+      pathGuard,
     };
 
     // 发射任务开始事件
@@ -560,6 +576,11 @@ export class PlainAgent extends EventEmitter {
       this.taskControllers.forEach(controller => controller.abort());
       this.taskControllers.clear();
     }
+  }
+
+  /** AgentRuntime 接口：取消任务（等价于 stop） */
+  cancel(taskId?: string): void {
+    this.stop(taskId);
   }
 
   /**
@@ -725,17 +746,21 @@ export class PlainAgent extends EventEmitter {
     const abortController = new AbortController();
     this.taskControllers.set(context.taskId, abortController);
     const skills = discoverSkills(process.cwd());
+    const workspaceRoot = this.currentWorkspaceRoot();
+    const pathGuard = this.createPathGuard(workspaceRoot);
     const ctx: ToolContext = {
       signal: abortController.signal,
       sessionId: this.sessionId,
       taskId: context.taskId,
-      emitEvent: (event: AgentEvent) => this.emitEvent(event),
+      emitEvent: (event: AgentEvent) => this.emitForTask(context.taskId, event),
       storage: this.storage || undefined,
       permissionCheck: async (tool, args) => this.checkPermission(tool, args),
       exemptToolResult: (callId) => this.historyManager.exemptToolResult(callId),
       jobs: this.jobService.registry,
       skills,
       subagentRuntime: this.subagentRuntime,
+      workspaceRoot,
+      pathGuard,
     };
     const taskStore = this.getTaskStore();
     try {
@@ -1121,15 +1146,46 @@ export class PlainAgent extends EventEmitter {
    * - 外部通过 agent.on('event', handler) 监听
    */
   private emitEvent(event: AgentEvent): void {
+    // 补齐 traceId / seq（taskId 由 emitForTask 负责）
+    const meta = { traceId: this.traceId, seq: this.eventSeq };
+    const stamped = stampEvent(event, meta, event.taskId);
+    this.eventSeq = meta.seq;
+
     // 保存事件到存储（text_delta 不持久化：量太大且可由 assistant 消息还原）
-    if (this.storage && event.type !== 'text_delta') {
-      this.storage.saveEvent(this.sessionId, event).catch(err => {
+    if (this.storage && stamped.type !== 'text_delta') {
+      this.storage.saveEvent(this.sessionId, stamped).catch(err => {
         console.error('Failed to save event:', err);
       });
     }
 
     // 发射事件
-    this.emit('event', event);
+    this.emit('event', stamped);
+  }
+
+  /** 当前工作区根（支持函数形式动态取值） */
+  private currentWorkspaceRoot(): string {
+    const option = this.workspaceRootOption;
+    if (typeof option === 'function') return resolve(option());
+    return resolve(option ?? process.cwd());
+  }
+
+  /** 按策略构建路径守卫；默认读 workspace + home，写仅 workspace */
+  private createPathGuard(workspace: string): PathGuard {
+    return new PathGuard(
+      this.config.pathPolicy ?? {
+        readRoots: [workspace, homedir()],
+        writeRoots: [workspace],
+      },
+    );
+  }
+
+  /** 给指定任务发事件：统一补 taskId（task-start / task-end 自带） */
+  private emitForTask(taskId: string, event: AgentEvent): void {
+    if (event.taskId) {
+      this.emitEvent(event);
+      return;
+    }
+    this.emitEvent({ ...event, taskId } as AgentEvent);
   }
 
   /**

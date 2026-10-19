@@ -101,10 +101,13 @@ export const exploreTool: Tool = {
       },
     },
   },
-  handler: async (args) => {
+  handler: async (args, ctx) => {
     try {
       const { maxDepth = 3, directoryPath } = args;
-      const abs = directoryPath ? resolvePath(directoryPath) : process.cwd();
+      const base = ctx.workspaceRoot ?? process.cwd();
+      const abs = directoryPath
+        ? resolvePath(directoryPath, { base, guard: ctx.pathGuard, mode: 'read' })
+        : base;
       const ignorePatterns = DEFAULT_IGNORED_PATTERNS;
 
       const rootNode = await exploreDirectory(abs, 0, maxDepth, ignorePatterns);
@@ -195,10 +198,11 @@ export const globTool: Tool = {
       },
     },
   },
-  handler: async (args) => {
+  handler: async (args, ctx) => {
     try {
       const { pattern, path } = args;
-      const cwd = path ? resolvePath(path) : process.cwd();
+      const base = ctx.workspaceRoot ?? process.cwd();
+      const cwd = path ? resolvePath(path, { base, guard: ctx.pathGuard, mode: 'read' }) : base;
       const regex = globToRegExp(pattern);
       const results: string[] = [];
       await walkFiles(cwd, '', regex, DEFAULT_IGNORED_PATTERNS, results, MAX_RESULTS);
@@ -259,7 +263,7 @@ export const grepTool: Tool = {
       },
     },
   },
-  handler: async (args) => {
+  handler: async (args, ctx) => {
     try {
       const {
         pattern,
@@ -269,7 +273,8 @@ export const grepTool: Tool = {
         case_insensitive = false,
       } = args;
 
-      const target = path ? resolvePath(path) : process.cwd();
+      const base = ctx.workspaceRoot ?? process.cwd();
+      const target = path ? resolvePath(path, { base, guard: ctx.pathGuard, mode: 'read' }) : base;
       let regex: RegExp;
       try {
         regex = new RegExp(pattern, case_insensitive ? 'gi' : 'g');

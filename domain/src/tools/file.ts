@@ -77,10 +77,10 @@ export const readFileTool: Tool = {
       },
     },
   },
-  handler: async (args) => {
+  handler: async (args, ctx) => {
     try {
       const { filePath, offset = 1, limit = 2000 } = args;
-      const abs = resolvePath(filePath);
+      const abs = resolvePath(filePath, { base: ctx.workspaceRoot, guard: ctx.pathGuard, mode: 'read' });
       const { text: content } = decodeFileText(await readFile(abs));
       recordMtime(abs);
 
@@ -138,11 +138,11 @@ export const writeFileTool: Tool = {
       },
     },
   },
-  handler: async (args) => {
+  handler: async (args, ctx) => {
     let tmp: string | null = null;
     try {
       const { filePath, content } = args;
-      const abs = resolvePath(filePath);
+      const abs = resolvePath(filePath, { base: ctx.workspaceRoot, guard: ctx.pathGuard, mode: 'write' });
       await mkdir(dirname(abs), { recursive: true });
 
       // 写前对比（写后 mtime 已变，警告必须在写之前取）
@@ -201,10 +201,10 @@ export const editFileTool: Tool = {
       },
     },
   },
-  handler: async (args) => {
+  handler: async (args, ctx) => {
     try {
       const { filePath, oldString, newString } = args;
-      const abs = resolvePath(filePath);
+      const abs = resolvePath(filePath, { base: ctx.workspaceRoot, guard: ctx.pathGuard, mode: 'write' });
 
       // 按文件实际编码解码（GBK 兜底），写回时保持原编码
       const { text: content, encoding } = decodeFileText(await readFile(abs));

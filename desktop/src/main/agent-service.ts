@@ -6,6 +6,7 @@
 
 import {
   PlainAgent,
+  RuntimeHost,
   SQLiteStorage,
   TaskOrchestrator,
   getBuiltinTools,
@@ -85,17 +86,11 @@ export class AgentService {
   private taskOrchestrator: TaskOrchestrator;
   private settingsStore: SettingsStore;
   private settings: AppSettings;
-  private agents = new Map<string, PlainAgent>();
-  private currentSessionId: string | null = null;
-  private onEventListeners = new Set<(frame: SessionEvent) => void>();
-  /** 每个会话同一时刻只允许一个任务，避免共享 PlainAgent 上下文互相污染 */
-  private runningSessions = new Set<string>();
+  /** 会话/工作区/事件/运行的共享宿主层 */
+  private host!: RuntimeHost;
   private mcpTools: Tool[] = [];
   private mcpCleanup: (() => Promise<void>) | null = null;
   private userDataDir: string;
-  private currentWorkspace: { path: string; name: string } | null = null;
-  /** 当前工作区是否由用户显式选择（false = 默认工作区） */
-  private workspaceExplicit = false;
   /** 默认工作区路径缓存，避免反复探测/创建目录 */
   private defaultWorkspaceCache: string | null = null;
 
@@ -118,18 +113,32 @@ export class AgentService {
     this.settingsStore = new SettingsStore(this.userDataDir);
     this.settings = this.settingsStore.load();
 
-    // 默认文件夹：启动时若未选择工作区，自动作为当前工作区
-    this.applyDefaultWorkspace();
-
-    // 加载 MCP 工具
     this.taskOrchestrator = new TaskOrchestrator({
       taskStore: this.taskStore,
       sessionStorage: this.storage,
       workerId: `desktop-${process.pid}`,
       // Read lazily so switching workspaces applies to later verifications.
-      workspaceRoot: () => this.currentWorkspace?.path ?? this.defaultWorkspacePath(),
-      createAgent: (sessionId) => this.createAgent(sessionId),
+      workspaceRoot: () => this.host.getWorkspace()?.path ?? this.defaultWorkspacePath(),
+      createAgent: (sessionId) => this.host.getOrCreateAgent(sessionId) as PlainAgent,
       prepareAgent: (agent) => agent.loadHistory().then(() => undefined),
+    });
+
+    // 会话/工作区/事件/运行状态统一交给 RuntimeHost
+    this.host = new RuntimeHost({
+      storage: this.storage,
+      createAgent: (sessionId) => this.createAgent(sessionId),
+      defaultWorkspace: () => this.defaultWorkspacePath(),
+      runTask: (sessionId, task, taskId, agent) =>
+        this.taskOrchestrator.run(sessionId, task, taskId, agent as PlainAgent, {
+          verification: this.buildVerificationPolicy(),
+        }),
+      cancelTask: async (sessionId, taskId) => {
+        if (taskId) {
+          await this.taskOrchestrator.cancel(taskId);
+        } else {
+          await this.taskOrchestrator.cancelSession(sessionId);
+        }
+      },
     });
 
     void this.loadMcp().then(() => this.taskOrchestrator.recover()).catch((error) => {
@@ -179,10 +188,10 @@ export class AgentService {
     await this.loadMcp();
 
     // 重新创建所有 agent 实例以使用新工具
-    const sessions = Array.from(this.agents.keys());
-    this.agents.clear();
+    const sessions = this.host.sessionIds();
+    this.host.resetAgents();
     for (const sid of sessions) {
-      this.agents.set(sid, this.createAgent(sid));
+      this.host.getOrCreateAgent(sid);
     }
   }
 
@@ -209,7 +218,7 @@ export class AgentService {
       permissionMode: this.settings.permissionMode,
       maxIterations: 150,
       // 文件工具的默认基准与写边界；会话切换后动态取值
-      workspaceRoot: () => this.currentWorkspace?.path ?? this.defaultWorkspacePath(),
+      workspaceRoot: () => this.host.getWorkspace()?.path ?? this.defaultWorkspacePath(),
       historyManagement: {
         enabled: true,
         maxTokens: 200_000,
@@ -220,42 +229,14 @@ export class AgentService {
       },
     });
 
-    // 转发 agent 事件（隔离错误，防止单个监听器异常影响其他监听器）；
-    // 事件必须带 sessionId，渲染进程才能按会话路由，避免多会话串台。
-    agent.on('event', (event: AgentEvent) => {
-      const frame: SessionEvent = { sessionId, event };
-      this.onEventListeners.forEach(listener => {
-        try {
-          listener(frame);
-        } catch (err) {
-          console.error('[AgentService] Event listener error:', err);
-        }
-      });
-    });
-
-    this.agents.set(sessionId, agent);
+    // 事件订阅与会话登记由 RuntimeHost 统一处理
     return agent;
   }
 
-  /**
-   * 获取当前会话的 agent 实例（不存在则创建新会话并持久化）
-   */
-  private getCurrentAgent(): PlainAgent {
-    if (!this.currentSessionId || !this.agents.has(this.currentSessionId)) {
-      // 创建新会话
-      const sessionId = randomUUID();
-      this.currentSessionId = sessionId;
-      const agent = this.createAgent(sessionId);
-
-      // 持久化会话记录（fire-and-forget，db 操作是同步的）；显式工作区才绑定路径
-      const workspace = this.workspaceExplicit ? this.currentWorkspace?.path : undefined;
-      this.storage.createSession(sessionId, '新会话', workspace).catch(err => {
-        console.error('创建会话失败:', err);
-      });
-
-      return agent;
-    }
-    return this.agents.get(this.currentSessionId)!;
+  /** 当前会话的 agent（无会话时兜底创建） */
+  private requireAgent(): PlainAgent {
+    const sessionId = this.host.ensureSession();
+    return this.host.getOrCreateAgent(sessionId) as PlainAgent;
   }
 
   /**
@@ -263,112 +244,48 @@ export class AgentService {
    * @returns 取消订阅函数
    */
   onEvent(listener: (frame: SessionEvent) => void): () => void {
-    this.onEventListeners.add(listener);
-    return () => this.onEventListeners.delete(listener);
+    return this.host.onEvent(listener);
   }
 
   // ============ 会话管理 ============
 
   /** 列出所有会话（默认工作区不落库，统一归一化为 undefined，便于按工作区分组） */
   async listSessions(): Promise<Session[]> {
-    const sessions = await this.storage.listSessions();
-    const def = this.defaultWorkspacePath();
-    return sessions.map(session =>
-      session.workspace === def ? { ...session, workspace: undefined } : session,
-    );
+    return this.host.listSessions();
   }
 
   /** 创建新会话：显式工作区才绑定路径，默认工作区存 null */
   async createSession(title: string): Promise<Session> {
-    const sessionId = randomUUID();
-    const agent = this.createAgent(sessionId);
-    this.currentSessionId = sessionId;
-    const workspace = this.workspaceExplicit ? this.currentWorkspace?.path : undefined;
-    await this.storage.createSession(sessionId, title, workspace);
-
-    return {
-      id: sessionId,
-      title,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      status: 'active',
-      ...(workspace ? { workspace } : {}),
-    };
+    return this.host.createSession(title);
   }
 
   /** 切换到指定会话（自动加载历史与它自己的工作区） */
   async switchSession(sessionId: string): Promise<number> {
-    const agent = this.agents.get(sessionId) || this.createAgent(sessionId);
-    this.currentSessionId = sessionId;
-
-    // 会话级工作区：绑定路径（非默认）则恢复为显式工作区；否则回默认
-    const bound = await this.storage.getSessionWorkspace(sessionId);
-    const def = this.defaultWorkspacePath();
-    if (bound && bound !== def && existsSync(bound)) {
-      const name = bound.split(/[/\\]/).filter(Boolean).pop() || 'workspace';
-      this.currentWorkspace = { path: bound, name };
-      this.workspaceExplicit = true;
-    } else {
-      const name = def.split(/[/\\]/).filter(Boolean).pop() || 'workspace';
-      this.currentWorkspace = { path: def, name };
-      this.workspaceExplicit = false;
-      // 旧数据里指向默认目录的绑定归一化为 null，避免侧边栏多出一个“默认目录”分组
-      if (bound) {
-        await this.storage.setSessionWorkspace(sessionId, null);
-      }
-    }
-
-    return agent.loadHistory();
+    return this.host.switchSession(sessionId);
   }
 
   /** 重命名会话 */
   async renameSession(sessionId: string, newTitle: string): Promise<void> {
-    await this.storage.renameSession(sessionId, newTitle);
+    await this.host.renameSession(sessionId, newTitle);
   }
 
   /** 删除会话 */
   async deleteSession(sessionId: string): Promise<void> {
-    await this.taskOrchestrator.cancelSession(sessionId);
-    // 删除存储中的数据
-    await this.storage.deleteSession(sessionId);
-
-    // 如果删除的是当前会话，清空当前会话
-    if (this.currentSessionId === sessionId) {
-      this.currentSessionId = null;
-    }
-
-    // 销毁 agent 实例
-    const agent = this.agents.get(sessionId);
-    if (agent) {
-      agent.destroy();
-      this.agents.delete(sessionId);
-    }
+    await this.host.deleteSession(sessionId);
   }
 
   /** 获取当前会话 ID */
   getSessionId(): string {
-    return this.getCurrentAgent().getSessionId();
+    return this.host.ensureSession();
   }
 
   // ============ 任务操作（委托给当前会话）============
 
   /** 提交任务（按 session 隔离；同一会话串行，不同会话可并行） */
   async submit(sessionId: string, task: string, taskId?: string): Promise<string> {
-    if (this.runningSessions.has(sessionId)) {
-      throw new Error('该会话已有任务在运行，请等待完成或先停止');
-    }
-    const agent = this.agents.get(sessionId) ?? this.createAgent(sessionId);
-
-    this.runningSessions.add(sessionId);
-    try {
-      // 首次对话后用第一个问题自动命名会话（fire-and-forget）
-      this.maybeAutoRenameSession(sessionId, task);
-      return await this.taskOrchestrator.run(sessionId, task, taskId, agent, {
-        verification: this.buildVerificationPolicy(),
-      });
-    } finally {
-      this.runningSessions.delete(sessionId);
-    }
+    // 首次对话后用第一个问题自动命名会话（fire-and-forget）
+    this.maybeAutoRenameSession(sessionId, task);
+    return this.host.submit(sessionId, task, taskId);
   }
 
   /** settings.verification -> 任务验证策略；关闭或缺命令时返回 undefined */
@@ -412,65 +329,35 @@ export class AgentService {
    * - 再传 taskId：只停该任务；
    * - 都不传：停止所有会话中正在运行的任务（应用退出兜底）。
    *
-   * 两路都做：orchestrator.cancel 负责落库为 cancelled 并发事件，
-   * agent.stop 直接 abort，避免任务没进 orchestrator 时停不下来。
+   * RuntimeHost 内部同时做 orchestrator 取消与 agent.abort 兜底。
    */
   stop(sessionId?: string, taskId?: string): void {
-    if (sessionId) {
-      const agent = this.agents.get(sessionId);
-      if (!agent) return;
-
-      if (taskId) {
-        void this.taskOrchestrator.cancel(taskId);
-      } else {
-        void this.taskOrchestrator.cancelSession(sessionId);
-      }
-      if (taskId) {
-        agent.stop(taskId);
-      } else {
-        agent.stop();
-      }
-      return;
-    }
-
-    const agents = [...this.agents.values()];
-    const running = new Set<string>();
-    for (const agent of agents) {
-      for (const id of agent.getRunningTasks()) running.add(id);
-    }
-    for (const id of running) {
-      void this.taskOrchestrator.cancel(id);
-    }
-    // 兜底：orchestrator 中没有记录（或取消失败）的任务也一并中断
-    for (const agent of agents) agent.stop();
+    this.host.stop(sessionId, taskId);
   }
 
   /** 获取运行中的任务 ID（传 sessionId 则只查该会话） */
   getRunningTasks(sessionId?: string): string[] {
-    if (sessionId) {
-      return this.agents.get(sessionId)?.getRunningTasks() ?? [];
-    }
-    return this.getCurrentAgent().getRunningTasks();
+    return this.host.getRunningTasks(sessionId);
   }
 
   /** 获取消息历史 */
   getMessages(full = false): ChatMessage[] {
-    return this.getCurrentAgent().getMessages(full);
+    return this.requireAgent().getMessages(full);
   }
 
   /** 获取历史使用情况 */
   getHistoryUsage() {
-    return this.getCurrentAgent().getHistoryUsage();
+    return this.requireAgent().getHistoryUsage();
   }
 
   /** 加载当前会话历史 */
   async loadHistory(): Promise<number> {
-    return this.getCurrentAgent().loadHistory();
+    return this.requireAgent().loadHistory();
   }
 
   /** 手动压缩历史 */
   async compressHistory(quick = false): Promise<void> {
-    await this.getCurrentAgent().compressHistory(quick);
+    await this.requireAgent().compressHistory(quick);
   }
 
   /** 获取当前配置（含是否已配置 API Key 的简略信息） */
@@ -499,20 +386,12 @@ export class AgentService {
 
     // 默认文件夹只影响之后新建的会话；当前会话保持自己的绑定
     this.defaultWorkspaceCache = null;
-    if (!this.currentSessionId || !this.workspaceExplicit) this.applyDefaultWorkspace();
-
-    // 重建 agent（销毁旧的，配置变了）
-    const oldSessionId = this.currentSessionId;
-    this.agents.forEach(agent => agent.destroy());
-    this.agents.clear();
+    const oldSessionId = this.host.getSessionId();
+    this.host.resetAgents();
 
     // 重建当前会话（如果存在）并恢复历史
     if (oldSessionId) {
-      const agent = this.createAgent(oldSessionId);
-      this.currentSessionId = oldSessionId;
-      await agent.loadHistory();
-    } else {
-      this.currentSessionId = null;
+      await this.host.switchSession(oldSessionId);
     }
   }
 
@@ -617,7 +496,7 @@ export class AgentService {
 
     const options: SkillInstallOptions = {
       target,
-      projectDir: target === 'project' ? this.currentWorkspace?.path : undefined,
+      projectDir: target === 'project' ? this.host.getWorkspace()?.path : undefined,
     };
 
     const result = await installRemoteSkill(detail, options);
@@ -666,54 +545,30 @@ export class AgentService {
   }
 
   /**
-   * 应用默认工作区（用于：启动、切换会话时该会话未绑定工作区、清除工作区）
-   */
-  private applyDefaultWorkspace(): void {
-    const path = this.defaultWorkspacePath();
-    const name = path.split(/[/\\]/).filter(Boolean).pop() || 'workspace';
-    this.currentWorkspace = { path, name };
-    this.workspaceExplicit = false;
-  }
-
-  /**
    * 获取当前工作区
    */
   getWorkspace(): { path: string; name: string } | null {
-    return this.currentWorkspace;
+    return this.host.getWorkspace();
   }
 
   /**
    * 设置工作区：更新当前会话的绑定并持久化
    */
   async setWorkspace(path: string): Promise<{ path: string; name: string }> {
-    const name = path.split(/[/\\]/).filter(Boolean).pop() || 'workspace';
-    this.currentWorkspace = { path, name };
-    this.workspaceExplicit = true;
-    if (this.currentSessionId) {
-      await this.storage.setSessionWorkspace(this.currentSessionId, path);
-    }
-    return this.currentWorkspace;
+    return this.host.setWorkspace(path);
   }
 
   /**
    * 清除当前会话的工作区绑定，回到默认文件夹
    */
   async clearWorkspace(): Promise<void> {
-    if (this.currentSessionId) {
-      await this.storage.setSessionWorkspace(this.currentSessionId, null);
-    }
-    this.applyDefaultWorkspace();
+    await this.host.clearWorkspace();
   }
 
   /** 销毁服务 */
   destroy(): void {
     this.taskOrchestrator.shutdown();
-    this.agents.forEach(agent => {
-      // Keep active work persisted so its lease can expire and be recovered.
-      if (agent.getRunningTasks().length === 0) agent.destroy();
-    });
-    this.agents.clear();
-    this.onEventListeners.clear();
+    this.host.destroyIdle();
 
     // 清理 MCP 连接
     if (this.mcpCleanup) {

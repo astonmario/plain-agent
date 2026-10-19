@@ -4,7 +4,7 @@
  */
 import { EventEmitter } from 'events';
 import { MemoryStorage } from '@plain-agent/domain';
-import type { AgentEvent } from '@plain-agent/domain';
+import type { AgentEvent, ChatMessage } from '@plain-agent/domain';
 import { AgentManager } from '../src/manager';
 import { buildApp } from '../src/app';
 
@@ -16,6 +16,7 @@ function check(name: string, cond: boolean, extra = '') {
 
 /** 可控 fake agent：submit 依次发 task-start/text_delta/assistant/task-end */
 class FakeAgent extends EventEmitter {
+  readonly traceId = 'fake-trace';
   submitted: string[] = [];
   stopped = false;
   compressed = false;
@@ -31,7 +32,7 @@ class FakeAgent extends EventEmitter {
     this.gate = new Promise(() => {});
   }
 
-  async submit(task: string): Promise<void> {
+  async submit(task: string): Promise<string> {
     this.submitted.push(task);
     const ts = Date.now();
     this.emit('event', { type: 'task-start', taskId: 't1', task, timestamp: ts } as AgentEvent);
@@ -39,12 +40,15 @@ class FakeAgent extends EventEmitter {
     this.emit('event', { type: 'text_delta', delta: `echo:${task}`, timestamp: ts } as AgentEvent);
     this.emit('event', { type: 'assistant', message: `echo:${task}`, timestamp: ts } as AgentEvent);
     this.emit('event', { type: 'task-end', taskId: 't1', timestamp: ts } as AgentEvent);
+    return `echo:${task}`;
   }
 
   stop(): void { this.stopped = true; this.emit('event', { type: 'stopped', timestamp: Date.now() } as AgentEvent); }
+  cancel(): void { this.stop(); }
+  getRunningTasks(): string[] { return []; }
   destroy(): void { this.destroyed = true; }
   getSessionId(): string { return this.sessionId; }
-  getMessages(): { role: string }[] { return [{ role: 'user' }]; }
+  getMessages(): ChatMessage[] { return [{ role: 'user', content: 'hi' }]; }
   async compressHistory(): Promise<void> { this.compressed = true; }
 }
 

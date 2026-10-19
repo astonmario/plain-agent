@@ -81,8 +81,9 @@ export { AnchorManager } from './anchor';
 export { CompressionTrigger } from './compression-trigger';
 export { DEFAULT_SYSTEM_PROMPT } from './prompt';
 export { SubagentRuntime, getSubagentTools } from './subagent';
-export { createRuntime, stampEvent } from './runtime';
+export { createRuntime, stampEvent, RuntimeHost } from './runtime';
 export type { AgentRuntime, RuntimeSubmitOptions, EventMetaState } from './runtime';
+export type { RuntimeHostOptions, RuntimeEvent, StreamFrame } from './runtime';
 export { PathGuard, PathViolationError } from './tools/path-guard';
 export type { PathPolicy } from './tools/path-guard';
 export {

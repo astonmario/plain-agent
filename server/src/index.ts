@@ -12,12 +12,11 @@ import {
   MemoryStorage,
   getBuiltinTools,
 } from '@plain-agent/domain';
-import type { SessionStorage, PermissionMode } from '@plain-agent/domain';
+import type { SessionStorage, PermissionMode, AgentRuntime } from '@plain-agent/domain';
 import { readFileSync, existsSync, mkdirSync } from 'fs';
 import { resolve, join } from 'path';
 import { homedir } from 'os';
 import { AgentManager } from './manager';
-import type { AgentLike } from './manager';
 import { buildApp } from './app';
 
 /** 从 cwd 向上逐级找 .env（就近优先），再 ~/.plain-agent/.env 兜底 */
@@ -82,7 +81,7 @@ const info = {
   project: process.cwd(),
 };
 
-function createAgent(sessionId: string): AgentLike {
+function createAgent(sessionId: string): AgentRuntime {
   const llmConfig = {
     provider: 'openai' as const,
     apiKey: process.env.API_KEY!,
@@ -110,7 +109,7 @@ function createAgent(sessionId: string): AgentLike {
       maxToolOutputLength: 1000,
       keepRecentMessages: 10,
     },
-  }) as unknown as AgentLike;
+  });
 }
 
 const manager = new AgentManager({ storage, createAgent });

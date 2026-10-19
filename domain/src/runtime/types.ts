@@ -17,6 +17,12 @@ export interface AgentRuntime {
   getMessages(full?: boolean): ChatMessage[];
   /** 正在运行的任务 ID */
   getRunningTasks(): string[];
+  /** 从存储加载历史（可选） */
+  loadHistory?(): Promise<number>;
+  /** 压缩历史（可选） */
+  compressHistory?(quick?: boolean): Promise<void>;
+  /** 历史用量（可选） */
+  getHistoryUsage?(useCompressed?: boolean): unknown;
   /** 释放资源 */
   destroy(): void;
 }

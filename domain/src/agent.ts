@@ -27,7 +27,7 @@ import { createHistoryLookupTool, createHistorySearchTool } from './tools/histor
 import { BackgroundJobService, type PendingJobResult } from './jobs/service';
 import { DEFAULT_SYSTEM_PROMPT } from './prompt';
 import { renderPreferencesPrompt } from './session-preferences';
-import { discoverSkills, skillsCatalogPrompt } from './skills';
+import { discoverSkills } from './skills';
 import { applyProxyConfig } from './proxy';
 import { SubagentRuntime, getSubagentTools } from './subagent';
 import type {
@@ -472,19 +472,8 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
         }
       }
 
-      // 注入技能目录到 system prompt（只改发送副本，不回写 fullMessages，避免污染持久化）
-      // 放在压缩之后：无论是否压缩，最终发送的 system 消息都带最新目录
-      const catalog = skillsCatalogPrompt(skills);
-      if (catalog) {
-        const sysIdx = messagesToSend.findIndex((m) => m.role === 'system');
-        if (sysIdx >= 0) {
-          messagesToSend = messagesToSend.map((m, i) =>
-            i === sysIdx ? { ...m, content: (m.content ?? '') + '\n' + catalog } : m
-          );
-        }
-      }
-
-      // 注入会话偏好（只改发送副本，不回写历史）
+      // 会话偏好仍注入 system prompt（变化频率低）；技能目录不再注入，
+      // 改为按需调用 list_skills，避免技能变化打掉整段前缀缓存。
       messagesToSend = await this.withSessionPreferences(messagesToSend);
 
       // 执行 ReAct 循环（核心逻辑在 loop.ts）
@@ -711,7 +700,6 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
         : message,
     );
   }
-
   private async loadTaskContext(taskId: string): Promise<TaskExecutionContext> {
     const existing = this.taskContexts.get(taskId);
     if (existing) return existing;
@@ -861,18 +849,6 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
           timestamp: Date.now(),
         });
       }
-      const catalog = skillsCatalogPrompt(skills);
-      if (catalog) {
-        const systemIndex = messagesToSend.findIndex(message => message.role === 'system');
-        if (systemIndex >= 0) {
-          messagesToSend = messagesToSend.map((message, index) =>
-            index === systemIndex
-              ? { ...message, content: `${message.content ?? ''}\n${catalog}` }
-              : message,
-          );
-        }
-      }
-
       messagesToSend = await this.withSessionPreferences(messagesToSend);
 
       const result = await agentLoop(

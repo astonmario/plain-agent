@@ -8,6 +8,36 @@ import type { Tool } from '../types';
 import { SKILL_NAME_RE, createUserSkill, globalSkillsDir, projectSkillsDir } from '../skills';
 
 /**
+ * 列出当前可用技能（名称 + 一句话描述）。
+ * 技能目录不注入 system prompt：技能变化不应让整段前缀缓存失效。
+ */
+export const listSkillsTool: Tool = {
+  name: 'list_skills',
+  description: '列出当前可用技能（名称与一句话描述）。任务可能匹配某个技能时先调用它，再用 use_skill 读取全文。',
+  schema: {
+    type: 'function',
+    function: {
+      name: 'list_skills',
+      description:
+        'List available skills (name and one-line description). Call this when a task may match an existing skill, then use use_skill to read the full content.',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+    },
+  },
+  handler: async (_args, ctx): Promise<string> => {
+    const skills = ctx.skills;
+    if (!skills || skills.size === 0) return '当前没有可用技能。';
+    const lines = [...skills.values()].map(
+      (s) => `- ${s.name}${s.origin === 'project' ? '（项目级）' : ''}: ${s.description}`,
+    );
+    return ['<available_skills>', ...lines, '</available_skills>'].join('\n');
+  },
+  meta: { readonly: true, concurrent: true },
+};
+
+/**
  * 按名读取技能全文。内置技能带 dir（SKILL.md 所在目录）：附在结果里，
  * 供 agent 用 read/glob/bash 读取 references/scripts/assets 等技能目录资源。
  */
@@ -23,7 +53,7 @@ export const useSkillTool: Tool = {
       parameters: {
         type: 'object',
         properties: {
-          name: { type: 'string', description: '技能名（<available_skills> 目录里的名字）' },
+          name: { type: 'string', description: '技能名（list_skills 返回的名字）' },
         },
         required: ['name'],
       },

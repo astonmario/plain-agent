@@ -20,7 +20,7 @@ export { createHistoryLookupTool, createHistorySearchTool } from './history-look
 export { webFetchTool, webSearchTool, htmlToMarkdown } from './web';
 export { browserUseTool } from './browser';
 export { askQuestionTool, ASK_TIMEOUT_MS } from './ask';
-export { useSkillTool, createSkillTool } from './skill';
+export { useSkillTool, createSkillTool, listSkillsTool } from './skill';
 
 // 工具注册表
 import { readFileTool, writeFileTool, editFileTool } from './file';
@@ -34,7 +34,7 @@ import { setSessionPreferencesTool } from './session-preferences';
 import { webFetchTool, webSearchTool } from './web';
 import { browserUseTool } from './browser';
 import { askQuestionTool } from './ask';
-import { useSkillTool, createSkillTool } from './skill';
+import { useSkillTool, createSkillTool, listSkillsTool } from './skill';
 import type { Tool } from '../types';
 
 /**
@@ -63,5 +63,6 @@ export function getBuiltinTools(): Tool[] {
     askQuestionTool,
     useSkillTool,
     createSkillTool,
+    listSkillsTool,
   ];
 }

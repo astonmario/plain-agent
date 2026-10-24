@@ -82,6 +82,10 @@ pnpm server
 pnpm dev:desktop
 ```
 
+![桌面端主界面](docs/images/desktop-main.png)
+
+> 桌面端：左侧按工作区分组会话，右侧是工具调用卡片、轮次分隔与上下文用量。
+
 ## 📦 项目结构（pnpm monorepo）
 
 ```

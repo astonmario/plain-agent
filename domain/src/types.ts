@@ -169,6 +169,8 @@ export interface ToolContext {
   gitBashPath?: string;
   /** 可用技能注册表（agent 每次提交任务时构建；use_skill 用） */
   skills?: Map<string, SkillEntry>;
+  /** 写后收尾：格式化 + 回读确认；undefined = 用默认配置（开启） */
+  postEdit?: PostEditConfig;
   /** 工作区根：文件工具的默认基准与写边界 */
   workspaceRoot?: string;
   /** 路径守卫；存在时文件工具必须通过它校验读写边界 */
@@ -265,6 +267,31 @@ export interface PersistedJob {
   consumedAt?: number | null;
 }
 
+// ============ 写后收尾配置 ============
+
+/**
+ * write_file / edit_file 成功后的收尾：
+ *   1. 格式化：项目里有 prettier / biome / eslint 就地对刚写的文件跑一次
+ *   2. 回读确认：格式化之后再读一遍磁盘，确认改动真的落地
+ *
+ * 两者都遵循「正常情况零噪声」：只有格式化真的改了内容、或回读发现异常，
+ * 才会在工具结果里多出一行。
+ */
+export interface PostEditConfig {
+  /** 总开关，默认 true */
+  enabled?: boolean;
+  /** 写后格式化，默认 true */
+  format?: boolean;
+  /** 写后回读确认，默认 true */
+  observe?: boolean;
+  /** 单次格式化超时，默认 20_000 */
+  timeoutMs?: number;
+  /** 超过这个大小不格式化，默认 1 MiB */
+  maxFormatBytes?: number;
+  /** 超过这个大小只做 stat 检查、不读内容，默认 2 MiB */
+  maxObserveBytes?: number;
+}
+
 // ============ 交互式验证配置 ============
 
 /**
@@ -328,6 +355,8 @@ export interface AgentConfig {
   pathPolicy?: PathPolicy;
   /** 交互式验证（写完就验）；不传则使用默认配置（开启） */
   verification?: InteractiveVerificationConfig;
+  /** 写后收尾（格式化 + 回读确认）；不传则使用默认配置（开启） */
+  postEdit?: PostEditConfig;
 }
 
 // ============ 消息历史管理配置 ============

@@ -448,6 +448,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       subagentRuntime: this.subagentRuntime, // 子 Agent 运行时（spawn_subagent 等工具用）
       workspaceRoot,
       pathGuard,
+      postEdit: this.config.postEdit,
     };
 
     // 发射任务开始事件
@@ -862,6 +863,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       subagentRuntime: this.subagentRuntime,
       workspaceRoot,
       pathGuard,
+      postEdit: this.config.postEdit,
     };
     const taskStore = this.getTaskStore();
     try {

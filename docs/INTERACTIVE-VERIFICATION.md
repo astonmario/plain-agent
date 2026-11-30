@@ -2,6 +2,8 @@
 
 > 状态：已实现，默认开启。
 > 位置：`domain/src/verify/`
+>
+> 单次写入的即时反馈（格式化 + 回读）不在这里，见 [POST-EDIT.md](POST-EDIT.md)。
 
 ## 解决什么问题
 

@@ -12,6 +12,7 @@ import { randomBytes } from 'crypto';
 import type { Tool } from '../types';
 import { decodeFileText } from './text-decode';
 import { resolvePath } from './paths';
+import { runPostEdit } from './post-edit';
 import iconv from 'iconv-lite';
 
 // ============ 文件 staleness 追踪（搬运自 any-code fileState.ts） ============
@@ -180,7 +181,15 @@ export const writeFileTool: Tool = {
       recordMtime(abs);
       markFileTouched(ctx.sessionId, abs);
 
-      return `Successfully wrote ${content.length} characters to ${filePath}${warn}`;
+      // 写后收尾：先格式化再回读；正常情况 post.text 是空串
+      const post = await runPostEdit(abs, { kind: 'write', content }, {
+        workspaceRoot: ctx.workspaceRoot ?? dirname(abs),
+        signal: ctx.signal,
+        config: ctx.postEdit,
+      });
+      recordMtime(abs);
+
+      return `Successfully wrote ${content.length} characters to ${filePath}${warn}${post.text}`;
     } catch (error) {
       if (tmp) {
         try { await unlink(tmp); } catch { /* 清理失败忽略 */ }
@@ -249,7 +258,15 @@ export const editFileTool: Tool = {
       recordMtime(abs);
       markFileTouched(ctx.sessionId, abs);
 
-      return `Successfully edited file.${warn}\n--- Removed:\n${oldString}\n--- Added:\n${newString}`;
+      // 写后收尾：先格式化再回读；正常情况 post.text 是空串
+      const post = await runPostEdit(abs, { kind: 'edit', oldString, newString }, {
+        workspaceRoot: ctx.workspaceRoot ?? dirname(abs),
+        signal: ctx.signal,
+        config: ctx.postEdit,
+      });
+      recordMtime(abs);
+
+      return `Successfully edited file.${warn}\n--- Removed:\n${oldString}\n--- Added:\n${newString}${post.text}`;
     } catch (error) {
       return `Error: ${error instanceof Error ? error.message : String(error)}`;
     }

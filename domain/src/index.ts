@@ -15,6 +15,23 @@ export {
   setSessionPreferencesTool,
 } from './tools';
 export {
+  detectFormatter,
+  runFormatter,
+  observeWrite,
+  runPostEdit,
+  resolvePostEditConfig,
+  clearFormatterCache,
+} from './tools/post-edit';
+export type {
+  PostEditConfig,
+  ResolvedPostEditConfig,
+  FormatterPick,
+  FormatterOutcome,
+  WriteExpectation,
+  Observation,
+  PostEditResult,
+} from './tools/post-edit';
+export {
   webFetchTool,
   webSearchTool,
   browserUseTool,

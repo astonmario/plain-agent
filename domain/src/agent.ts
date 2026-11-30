@@ -39,9 +39,22 @@ import type {
   PermissionContext
 } from './types';
 import type { TaskCheckpoint, TaskStore } from './tasks';
+import { isVerificationRequired } from './tasks/verification';
+import type { TaskVerificationPolicy } from './tasks/verification';
 import type { AgentRuntime } from './runtime/types';
 import { stampEvent } from './runtime/event-meta';
 import { PathGuard } from './tools/path-guard';
+import { listTouchedFiles, resetTouchedFiles } from './tools/file';
+import {
+  discoverProjectChecks,
+  formatVerificationReport,
+  isDocsOnly,
+  resolveVerificationConfig,
+  runVerification,
+  summarizeReport,
+  verificationLogDir,
+} from './verify';
+import type { ResolvedVerificationConfig, VerifyReport } from './verify';
 
 export interface AgentTurnResult {
   status: 'paused' | 'completed' | 'waiting_child' | 'waiting_user' | 'blocked' | 'failed';
@@ -104,6 +117,12 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
   // 子 Agent 运行时（可选）
   private subagentRuntime?: SubagentRuntime;
 
+  // 交互式验证（写完就验）
+  private readonly verifyConfig: ResolvedVerificationConfig;
+
+  // 当前处于第几轮自动修复：0 = 本轮是用户发起的那一轮
+  private remediationRound = 0;
+
   /**
    * 构造函数
    *
@@ -134,6 +153,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     this.storage = config.storage || null;
     this.sessionId = config.sessionId || randomUUID();
     this.systemPrompt = config.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+    this.verifyConfig = resolveVerificationConfig(config.verification);
     this.fullMessages = [{ role: 'system', content: this.systemPrompt }];
     this.permissionContext = {
       mode: config.permissionMode || 'standard',
@@ -397,6 +417,10 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     // 生成任务 ID
     const id = taskId || randomUUID();
 
+    // 用户发起的新一轮：清掉上一轮记录的文件改动。
+    // 自动修复轮（remediationRound > 0）要保留，否则验证范围会被清空。
+    if (this.remediationRound === 0) resetTouchedFiles(this.sessionId);
+
     // 创建该任务的中断控制器
     const abortController = new AbortController();
     this.taskControllers.set(id, abortController);
@@ -508,6 +532,24 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
         }
       }
 
+      // 写完就验：本轮 write_file / edit_file 改过文件，就跑一遍项目自带检查。
+      // 失败且允许自动修复时，用同一个 taskId 再跑一轮，把报告当任务描述喂回去。
+      const verification = await this.runInteractiveVerification(id, abortController.signal);
+      if (
+        verification &&
+        !verification.passed &&
+        this.verifyConfig.autoFix &&
+        this.remediationRound < this.verifyConfig.maxFixRounds &&
+        !abortController.signal.aborted
+      ) {
+        this.remediationRound += 1;
+        try {
+          return await this.submit(formatVerificationReport(verification), id);
+        } finally {
+          this.remediationRound -= 1;
+        }
+      }
+
       // 发射任务完成事件
       this.emitEvent({
         type: 'task-end',
@@ -529,6 +571,75 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       // 清理该任务的控制器（无论成功、失败还是取消）
       this.taskControllers.delete(id);
     }
+  }
+
+  /**
+   * 交互式验证：本轮改过文件就跑一遍项目自带的检查。
+   *
+   * - 检查项由 discoverProjectChecks 探测（或用 config.verification.checks 显式指定）
+   * - 事件里只带摘要，完整输出落在 ~/.plain-agent/verify/<session>/<task>/ 下
+   * - 任何异常都吞掉：验证本身坏掉，不应该让一次正常对话失败
+   */
+  private async runInteractiveVerification(
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<VerifyReport | null> {
+    const cfg = this.verifyConfig;
+    if (!cfg.enabled) return null;
+
+    const touched = listTouchedFiles(this.sessionId);
+    if (touched.length === 0 && !cfg.alwaysRun) return null;
+    if (touched.length > 0 && isDocsOnly(touched) && !cfg.alwaysRun) return null;
+
+    try {
+      const workspaceRoot = this.currentWorkspaceRoot();
+      const discovered = cfg.checks
+        ? { root: workspaceRoot, checks: cfg.checks }
+        : discoverProjectChecks(workspaceRoot, { includeTests: cfg.includeTests });
+      if (discovered.checks.length === 0) return null;
+
+      const report = await runVerification({
+        root: discovered.root,
+        checks: discovered.checks,
+        signal,
+        changedFiles: touched,
+        timeoutMs: cfg.timeoutMs,
+        totalTimeoutMs: cfg.totalTimeoutMs,
+        logRoot: verificationLogDir(this.sessionId, taskId),
+      });
+
+      this.emitEvent({
+        type: 'verification',
+        passed: report.passed,
+        round: this.remediationRound,
+        durationMs: report.durationMs,
+        changedFiles: report.changedFiles,
+        checks: summarizeReport(report),
+        timestamp: Date.now(),
+      });
+
+      return report;
+    } catch (error) {
+      console.error('Interactive verification failed:', error);
+      return null;
+    }
+  }
+
+  /**
+   * durable 路径（runTurn / TaskOrchestrator）的验证入口。
+   *
+   * 与 submit 路径的区别：
+   * - 任务自带验证策略时直接跳过 —— 编排器会在 runTurn 之后跑 runVerificationFlow，
+   *   两者都跑就是同一轮验两遍
+   * - 不做自动修复轮：runTurn 带 checkpoint / 预算语义，递归重入会破坏它
+   */
+  private async runTurnVerification(
+    taskId: string,
+    policy: TaskVerificationPolicy | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (isVerificationRequired(policy)) return;
+    await this.runInteractiveVerification(taskId, signal);
   }
 
   /**
@@ -733,6 +844,8 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
   ): Promise<AgentTurnResult> {
     const abortController = new AbortController();
     this.taskControllers.set(context.taskId, abortController);
+    // 本轮的改动从零开始记：验证只关心这一轮写了什么
+    resetTouchedFiles(this.sessionId);
     const skills = discoverSkills(process.cwd());
     const workspaceRoot = this.currentWorkspaceRoot();
     const pathGuard = this.createPathGuard(workspaceRoot);
@@ -880,6 +993,9 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       );
       context.iteration = result.iteration;
       if (result.stopReason === 'completed') {
+        // 写完就验（durable 路径）：CLI / 桌面走 runTurn，不经过 submit()。
+        // 任务自带验证策略时交给编排器的 runVerificationFlow，避免同一轮验两遍。
+        await this.runTurnVerification(context.taskId, task?.verification, abortController.signal);
         this.emitTaskEnded(context.taskId);
         return {
           status: 'completed',

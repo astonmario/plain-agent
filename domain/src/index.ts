@@ -95,6 +95,24 @@ export {
   runVerificationFlow,
   resumeVerificationFlow,
 } from './tasks';
+export {
+  discoverProjectChecks,
+  clearProjectChecksCache,
+  runVerification,
+  formatVerificationReport,
+  summarizeReport,
+  resolveVerificationConfig,
+  verificationLogDir,
+  isDocsOnly,
+} from './verify';
+export type {
+  ProjectChecks,
+  DiscoverOptions,
+  VerifyReport,
+  VerifyCheckReport,
+  RunVerificationOptions,
+  ResolvedVerificationConfig,
+} from './verify';
 
 export type {
   AgentConfig,
@@ -113,6 +131,7 @@ export type {
   HistoryManagementConfig,
   InteractionQuestion,
   SkillEntry,
+  InteractiveVerificationConfig,
 } from './types';
 
 export type { HistoryConfig } from './history-manager';

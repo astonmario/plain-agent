@@ -659,6 +659,19 @@ function App({ client }: AppProps) {
         });
         break;
 
+      case 'verification': {
+        const failed = event.checks.filter((c) => c.status !== 'passed').map((c) => c.name);
+        const seconds = (event.durationMs / 1000).toFixed(1);
+        appendMessage({
+          kind: event.passed ? 'system' : 'warning',
+          text: event.passed
+            ? `✅ 验证通过（${event.checks.length} 项，${seconds}s）`
+            : `⚠️ 验证未通过${event.round > 0 ? '（修复后仍有问题）' : ''}：${failed.join('、')}（${seconds}s）`,
+          timestamp: event.timestamp,
+        });
+        break;
+      }
+
       case 'error':
         flushStreaming();
         closeToolGroup();

@@ -4,6 +4,7 @@
  */
 
 import type { TaskStore } from './tasks/store';
+import type { VerificationCheck } from './tasks/verification';
 import type { SessionPreferences } from './session-preferences';
 import type { AnchorSnapshot } from './anchor';
 import type { PathGuard, PathPolicy } from './tools/path-guard';
@@ -65,6 +66,23 @@ export type AgentEvent = AgentEventMeta &
     | { type: 'stopped' }
     | { type: 'compression'; level: 1 | 2 | 3; tokensBefore: number; tokensAfter: number }
     | { type: 'session-warning'; reason: 'too-long' | 'frequent-compression'; suggestion: string }
+    /**
+     * 交互式验证结果（写完就验）。
+     * round=0 是本轮首次验证；autoFix 打开时，失败后会以 round=1 再跑一趟修复。
+     */
+    | {
+        type: 'verification';
+        passed: boolean;
+        round: number;
+        durationMs: number;
+        changedFiles: string[];
+        checks: {
+          name: string;
+          status: 'passed' | 'failed' | 'skipped';
+          durationMs: number;
+          error?: string;
+        }[];
+      }
     | { type: 'interaction'; id: string; questions: InteractionQuestion[] }
     | { type: 'subagent-created'; runId: string; task: string; depth: number }
     | { type: 'subagent-progress'; runId: string; message: string }
@@ -247,6 +265,34 @@ export interface PersistedJob {
   consumedAt?: number | null;
 }
 
+// ============ 交互式验证配置 ============
+
+/**
+ * 「写完就验」：一轮任务里只要有文件被 write_file / edit_file 改过，
+ * 就在收尾时跑一遍项目自带的检查，并把失败结果回灌给模型。
+ *
+ * 检查项默认自动探测（package.json 的 typecheck/lint → tsc → eslint）；
+ * 显式传 checks 则完全覆盖探测结果。
+ */
+export interface InteractiveVerificationConfig {
+  /** 总开关，默认 true */
+  enabled?: boolean;
+  /** 显式指定检查项；不传则自动探测 */
+  checks?: VerificationCheck[];
+  /** 单检查超时，默认 120_000 */
+  timeoutMs?: number;
+  /** 整轮验证预算，默认 300_000 */
+  totalTimeoutMs?: number;
+  /** 验证失败后是否自动补一轮修复，默认 true */
+  autoFix?: boolean;
+  /** 修复轮上限，默认 1（最多多跑一轮，避免烧 token 的死循环） */
+  maxFixRounds?: number;
+  /** 没有任何文件改动时是否仍然验证，默认 false */
+  alwaysRun?: boolean;
+  /** 探测时是否包含 package.json 的 test 脚本，默认 false */
+  includeTests?: boolean;
+}
+
 // ============ Agent 配置 ============
 
 export interface AgentConfig {
@@ -280,6 +326,8 @@ export interface AgentConfig {
   workspaceRoot?: string | (() => string);
   /** 路径策略；默认读 workspace + home，写仅 workspace */
   pathPolicy?: PathPolicy;
+  /** 交互式验证（写完就验）；不传则使用默认配置（开启） */
+  verification?: InteractiveVerificationConfig;
 }
 
 // ============ 消息历史管理配置 ============

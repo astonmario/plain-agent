@@ -20,6 +20,30 @@ import iconv from 'iconv-lite';
 
 const fileMtimes = new Map<string, number>();
 
+// ============ 本轮改过的文件（供交互式验证判断"要不要跑检查"） ============
+// 按会话隔离：同进程里可能同时存在多个会话的 agent。
+// 只记录经过 write_file / edit_file 的文件；bash 里重定向写出的文件不在内（见 docs）。
+
+const touchedBySession = new Map<string, Set<string>>();
+
+export function markFileTouched(sessionId: string, absolutePath: string): void {
+  if (!sessionId) return;
+  let set = touchedBySession.get(sessionId);
+  if (!set) {
+    set = new Set();
+    touchedBySession.set(sessionId, set);
+  }
+  set.add(absolutePath);
+}
+
+export function resetTouchedFiles(sessionId: string): void {
+  touchedBySession.delete(sessionId);
+}
+
+export function listTouchedFiles(sessionId: string): string[] {
+  return [...(touchedBySession.get(sessionId) ?? [])];
+}
+
 /** 当前 mtime（ms）；文件不存在返回 undefined */
 function mtimeOf(p: string): number | undefined {
   try {
@@ -154,6 +178,7 @@ export const writeFileTool: Tool = {
       await rename(tmp, abs);
       tmp = null;
       recordMtime(abs);
+      markFileTouched(ctx.sessionId, abs);
 
       return `Successfully wrote ${content.length} characters to ${filePath}${warn}`;
     } catch (error) {
@@ -222,6 +247,7 @@ export const editFileTool: Tool = {
         encoding === 'gbk' ? iconv.encode(edit.content, 'gbk') : Buffer.from(edit.content, 'utf8'),
       );
       recordMtime(abs);
+      markFileTouched(ctx.sessionId, abs);
 
       return `Successfully edited file.${warn}\n--- Removed:\n${oldString}\n--- Added:\n${newString}`;
     } catch (error) {

@@ -197,6 +197,19 @@ export default function App(props: AppProps) {
         case 'session-warning':
           addMessage(MessageType.WARNING, `会话警告: ${e.suggestion}`);
           break;
+        case 'verification': {
+          const failed = e.checks.filter((c) => c.status !== 'passed').map((c) => c.name);
+          const seconds = (e.durationMs / 1000).toFixed(1);
+          if (e.passed) {
+            addMessage(MessageType.SYSTEM, `✅ 验证通过（${e.checks.length} 项，${seconds}s）`);
+          } else {
+            addMessage(
+              MessageType.WARNING,
+              `⚠️ 验证未通过${e.round > 0 ? '（修复后仍有问题）' : ''}：${failed.join('、')}（${seconds}s）`,
+            );
+          }
+          break;
+        }
         case 'interaction':
           flushTools();
           flushStream();

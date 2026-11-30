@@ -267,6 +267,34 @@ export interface PersistedJob {
   consumedAt?: number | null;
 }
 
+// ============ 系统提示词上下文 ============
+
+/** 追加到 system prompt 末尾的一段内容 */
+export interface PromptSection {
+  /** 稳定标识，便于去重与调试 */
+  id: string;
+  /** 有标题时渲染成 `## 标题`；没有就直接拼正文 */
+  title?: string;
+  content: string;
+}
+
+/**
+ * 提示词上下文配置。
+ *
+ * 这是**纯加法**：基础人设（DEFAULT_SYSTEM_PROMPT 或调用方传入的 systemPrompt）
+ * 保持不变，这里只决定在其后追加什么。基础人设不会被替换，也不该被替换。
+ */
+export interface PromptContextConfig {
+  /**
+   * 是否注入运行环境段（日期/OS/工作区/shell/git 分支/包管理器）。
+   * 默认 true —— 这些是事实而不是人设，对通用 Agent 同样是净收益。
+   * 设为 false 时拼出来的 prompt 与引入本机制之前逐字节相同。
+   */
+  environment?: boolean;
+  /** 调用方追加的段，数组顺序即拼接顺序 */
+  sections?: PromptSection[];
+}
+
 // ============ 写后收尾配置 ============
 
 /**
@@ -357,6 +385,11 @@ export interface AgentConfig {
   verification?: InteractiveVerificationConfig;
   /** 写后收尾（格式化 + 回读确认）；不传则使用默认配置（开启） */
   postEdit?: PostEditConfig;
+  /**
+   * 系统提示词上下文：在基础人设之后追加环境段 / 自定义段。
+   * 不传 = 注入环境段；`{ environment: false }` = 与引入前的输出完全一致。
+   */
+  promptContext?: PromptContextConfig;
 }
 
 // ============ 消息历史管理配置 ============

@@ -97,6 +97,15 @@ export type {
 export { AnchorManager } from './anchor';
 export { CompressionTrigger } from './compression-trigger';
 export { DEFAULT_SYSTEM_PROMPT } from './prompt';
+export {
+  buildSystemPrompt,
+  composeSystemPrompt,
+  collectEnvironment,
+  renderEnvironmentBlock,
+  resolvePromptSections,
+  ENVIRONMENT_SECTION_TITLE,
+} from './prompt-context';
+export type { EnvironmentSnapshot, BuildPromptOptions } from './prompt-context';
 export { SubagentRuntime, getSubagentTools } from './subagent';
 export { createRuntime, stampEvent, RuntimeHost } from './runtime';
 export type { AgentRuntime, RuntimeSubmitOptions, EventMetaState } from './runtime';
@@ -149,6 +158,8 @@ export type {
   InteractionQuestion,
   SkillEntry,
   InteractiveVerificationConfig,
+  PromptSection,
+  PromptContextConfig,
 } from './types';
 
 export type { HistoryConfig } from './history-manager';

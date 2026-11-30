@@ -26,6 +26,7 @@ import type { AnchorSnapshot } from './anchor';
 import { createHistoryLookupTool, createHistorySearchTool } from './tools/history-lookup';
 import { BackgroundJobService, type PendingJobResult } from './jobs/service';
 import { DEFAULT_SYSTEM_PROMPT } from './prompt';
+import { composeSystemPrompt } from './prompt-context';
 import { renderPreferencesPrompt } from './session-preferences';
 import { discoverSkills } from './skills';
 import { applyProxyConfig } from './proxy';
@@ -152,7 +153,12 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     const baseTools = config.tools;
     this.storage = config.storage || null;
     this.sessionId = config.sessionId || randomUUID();
-    this.systemPrompt = config.systemPrompt ?? DEFAULT_SYSTEM_PROMPT;
+    // 基础人设原样保留，只在后面追加环境段等上下文（promptContext.environment=false 时完全不加）
+    this.systemPrompt = composeSystemPrompt(
+      config.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+      config.promptContext,
+      this.currentWorkspaceRoot(),
+    );
     this.verifyConfig = resolveVerificationConfig(config.verification);
     this.fullMessages = [{ role: 'system', content: this.systemPrompt }];
     this.permissionContext = {

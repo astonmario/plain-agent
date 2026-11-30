@@ -40,6 +40,7 @@
     "test:prefs": "tsx test/test-session-preferences.ts",
     "test:verify": "tsx test/test-verify-interactive.ts",
     "test:post-edit": "tsx test/test-post-edit.ts",
+    "test:prompt-context": "tsx test/test-prompt-context.ts",
     "test:usage": "tsx test/test-usage.ts",
     "test:subagent": "tsx test/test-subagent-runtime.ts",
     "test:subagent:e2e": "tsx test/test-subagent.ts"

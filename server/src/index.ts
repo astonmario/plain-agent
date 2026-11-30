@@ -15,7 +15,8 @@ import {
 import type { SessionStorage, PermissionMode, AgentRuntime } from '@plain-agent/domain';
 import { readFileSync, existsSync, mkdirSync } from 'fs';
 import { resolve, join, dirname, isAbsolute } from 'path';
-import { homedir } from 'os';
+import { homedir, networkInterfaces } from 'os';
+import { fileURLToPath } from 'url';
 import { AgentManager } from './manager';
 import { buildApp } from './app';
 
@@ -128,29 +129,76 @@ function createAgent(sessionId: string): AgentRuntime {
 }
 
 const manager = new AgentManager({ storage, createAgent });
-const app = buildApp({ manager, storage, info });
+
+// ---- 监听地址与远程鉴权 ----
+
+const hostArg = process.argv.find((a) => a.startsWith('--host='));
+const hostname = hostArg
+  ? hostArg.split('=')[1]
+  : process.env.HOST || '127.0.0.1';
+const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+const remoteToken = (process.env.REMOTE_TOKEN || '').trim();
+
+if (!isLoopback && !remoteToken) {
+  console.error('❌ 绑定非 loopback 地址时必须配置 REMOTE_TOKEN，否则服务器拒绝启动。');
+  console.error('   生成一个：node -e "console.log(require(\'crypto\').randomBytes(18).toString(\'base64url\'))"');
+  console.error('   然后：REMOTE_TOKEN=<token> pnpm server --host=0.0.0.0');
+  process.exit(1);
+}
+
+const publicDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'public');
+
+const app = buildApp({
+  manager,
+  storage,
+  info,
+  // 只要配了 REMOTE_TOKEN 就启用鉴权（本地也能测）；没配且绑 loopback 则不鉴权
+  token: remoteToken,
+  publicDir,
+});
 
 const portArg = process.argv.find((a) => a.startsWith('--port='));
 const port = portArg ? Number(portArg.split('=')[1]) : Number(process.env.PORT) || 3000;
 
+/** 列出可用的局域网地址，手机填其中一个 */
+function lanAddresses(): string[] {
+  const out: string[] = [];
+  for (const list of Object.values(networkInterfaces())) {
+    for (const item of list ?? []) {
+      if (item.family === 'IPv4' && !item.internal) out.push(item.address);
+    }
+  }
+  return out;
+}
+
 console.log(`\n🚀 Plain Agent HTTP Server`);
 console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
-console.log(`📍 地址: http://127.0.0.1:${port}`);
+if (isLoopback) {
+  console.log(`📍 地址: http://127.0.0.1:${port}`);
+} else {
+  for (const address of lanAddresses()) {
+    console.log(`📱 手机访问: http://${address}:${port}/`);
+  }
+  console.log(`🔑 鉴权: 已启用（token 长度 ${remoteToken.length}，不在日志中回显）`);
+}
 console.log(`📊 配置: ${info.model}${info.persisted ? '' : ' · 内存模式'}`);
 console.log(`🔧 工具: ${info.toolCount} 个`);
-console.log(`📁 项目: ${info.project}`);
+console.log(`📁 工作区: ${info.project}`);
 console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`);
 console.log(`📖 主要端点:`);
 console.log(`  GET  /health                              - 健康检查`);
-console.log(`  POST /api/sessions                        - 创建会话`);
+console.log(`  GET  /                                    - 手机端页面`);
 console.log(`  GET  /api/sessions                        - 会话列表`);
-console.log(`  POST /api/sessions/:id/run                - 提交任务（SSE 流）`);
-console.log(`  GET  /api/sessions/:id/stream?since=N     - 重挂续传（SSE）`);
+console.log(`  POST /api/sessions/:id/attach             - 实例化会话并取事件水位`);
+console.log(`  POST /api/sessions/:id/queue              - 排队任务（支持 cid 幂等）`);
+console.log(`  GET  /api/sessions/:id/stream?since=N     - 事件流（SSE，断线续传）`);
 console.log(`  POST /api/sessions/:id/stop               - 停止并清空队列`);
-console.log(`  POST /api/sessions/:id/queue              - 排队任务`);
-console.log(`  POST /api/sessions/:id/interact           - 回答 ask_question`);
+console.log(`  POST /api/sessions/:id/interact           - 回答审批 / 提问`);
 console.log(`  POST /api/sessions/:id/compact            - 手动压缩历史`);
 console.log(`  GET  /api/running                         - 运行中会话`);
+if (isLoopback) {
+  console.log(`\n提示：要让手机连上，用 REMOTE_TOKEN=<token> pnpm server --host=0.0.0.0`);
+}
 console.log(`\n按 Ctrl+C 停止服务器\n`);
 
-serve({ fetch: app.fetch, port, hostname: '127.0.0.1' });
+serve({ fetch: app.fetch, port, hostname });

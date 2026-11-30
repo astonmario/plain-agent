@@ -10,7 +10,8 @@
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "test:smoke": "tsx test/smoke-server.ts",
-    "test": "npm run typecheck && npm run test:smoke"
+    "test:remote": "node test/smoke-remote.mjs",
+    "test": "npm run typecheck && npm run test:smoke && npm run test:remote"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.4",

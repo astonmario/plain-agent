@@ -13,10 +13,13 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { stream } from 'hono/streaming';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { SessionStorage } from '@plain-agent/domain';
 import { hasPendingInteraction } from '@plain-agent/domain';
 import { AgentManager, TERMINAL_EVENTS } from './manager';
 import type { StreamFrame } from './manager';
+import { createTokenGuard } from './auth';
 import { SettingsStore } from './settings';
 
 export interface AppInfo {
@@ -31,6 +34,10 @@ export interface AppDeps {
   manager: AgentManager;
   storage: SessionStorage;
   info: AppInfo;
+  /** 远程访问 token；空字符串 = 不鉴权（仅绑定 loopback 时使用） */
+  token?: string;
+  /** 手机端静态页目录；不传则不提供 `/` */
+  publicDir?: string;
 }
 
 const SSE_HEADERS = {
@@ -53,7 +60,40 @@ export function buildApp(deps: AppDeps): Hono {
   const app = new Hono();
   const settingsStore = new SettingsStore();
 
+  // 远程提交的幂等去重：手机弱网/切后台会重发同一条指令
+  const recentCids = new Map<string, number>();
+  const CID_TTL_MS = 10 * 60 * 1000;
+
+  const pruneCids = (now: number): void => {
+    for (const [cid, at] of recentCids) {
+      if (now - at > CID_TTL_MS) recentCids.delete(cid);
+    }
+  };
+
+  const readCid = (body: unknown): string | null => {
+    if (!body || typeof body !== 'object') return null;
+    const raw = (body as { cid?: unknown }).cid;
+    return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 128) : null;
+  };
+
   app.use('/*', cors());
+
+  // 远程鉴权：token 为空时不挂（只有绑 loopback 才有这种用法）
+  if (deps.token) {
+    app.use('/*', createTokenGuard(deps.token));
+  }
+
+  // ---- 手机端页面 ----
+
+  app.get('/', async (c) => {
+    if (!deps.publicDir) return c.text('remote ui not configured', 503);
+    try {
+      const html = await readFile(join(deps.publicDir, 'index.html'), 'utf-8');
+      return c.html(html);
+    } catch {
+      return c.text('手机端页面尚未就绪：server/public/index.html 不存在', 503);
+    }
+  });
 
   app.get('/health', (c) =>
     c.json({ status: 'ok', timestamp: Date.now(), version: '0.2.0' }),
@@ -95,6 +135,16 @@ export function buildApp(deps: AppDeps): Hono {
   app.get('/api/sessions/:sessionId/messages', async (c) => {
     const messages = await manager.messages(c.req.param('sessionId'));
     return c.json({ messages });
+  });
+
+  /**
+   * 确保进程内有该会话的 agent 实例，返回当前事件水位。
+   * 远程客户端在"还没发第一条消息"时就要挂事件流，而 /stream 对未实例化的会话返回 404。
+   */
+  app.post('/api/sessions/:sessionId/attach', async (c) => {
+    const sessionId = c.req.param('sessionId');
+    const seq = await manager.ensure(sessionId);
+    return c.json({ seq, running: manager.isRunning(sessionId) });
   });
 
   app.get('/api/sessions/:sessionId/events', async (c) => {
@@ -194,11 +244,29 @@ export function buildApp(deps: AppDeps): Hono {
   });
 
   app.post('/api/sessions/:sessionId/queue', async (c) => {
+    const sessionId = c.req.param('sessionId');
     const body = await c.req.json().catch(() => ({}));
     if (typeof body?.task !== 'string' || !body.task.trim()) {
       return c.json({ error: 'Missing or invalid task' }, 400);
     }
-    const { status, startSeq } = manager.run(c.req.param('sessionId'), body.task.trim());
+
+    const cid = readCid(body);
+    const now = Date.now();
+    pruneCids(now);
+    if (cid && recentCids.has(cid)) {
+      return c.json({ status: 'duplicate', startSeq: 0 });
+    }
+
+    // 与本地 CLI 共用同一个库：别人写过盘就拒绝，而不是覆盖
+    if (await manager.guardExternalWrite(sessionId) === 'stale') {
+      return c.json(
+        { error: 'stale_session', message: '会话已被其他进程修改，请重新打开该会话' },
+        409,
+      );
+    }
+
+    const { status, startSeq } = manager.run(sessionId, body.task.trim());
+    if (cid) recentCids.set(cid, Date.now());
     return c.json({ status, startSeq });
   });
 

@@ -26,7 +26,7 @@ export interface ManagerDeps {
 export class AgentManager {
   private readonly host: RuntimeHost;
 
-  constructor(deps: ManagerDeps) {
+  constructor(private readonly deps: ManagerDeps) {
     this.host = new RuntimeHost({
       storage: deps.storage,
       createAgent: deps.createAgent,
@@ -35,6 +35,51 @@ export class AgentManager {
 
   has(sessionId: string): boolean {
     return this.host.has(sessionId);
+  }
+
+  isRunning(sessionId: string): boolean {
+    return this.host.isRunning(sessionId);
+  }
+
+  /**
+   * 确保会话在进程内已实例化，返回当前事件水位。
+   *
+   * 为什么需要它：`/stream` 在会话未实例化时返回 404（agent 还不存在），
+   * 而远程客户端会在"还没发第一条消息"时就先挂上事件流。所以先 ensure 再订阅。
+   * 会话正在运行时不做 loadHistory —— 那会把内存里的在跑状态覆盖掉。
+   */
+  async ensure(sessionId: string): Promise<number> {
+    const agent = this.host.getOrCreateAgent(sessionId);
+    if (!this.host.isRunning(sessionId)) {
+      await agent.loadHistory?.();
+    }
+    return this.host.frames(sessionId).length;
+  }
+
+  /**
+   * 乐观并发检查：别的进程（CLI / 桌面）改过这个会话就返回 'stale'。
+   *
+   * 远程层与本地 CLI 共用同一个 SQLite，双方各自持有一份内存历史。
+   *
+   * 判据只取一个方向：**磁盘比内存多**才说明有人在我们加载之后写过盘。
+   * 反过来（内存比磁盘多）是正常的 —— 本轮消息还没落盘、或者嵌入方用的是
+   * 非持久化 agent。运行中的会话直接跳过：此时差异必然存在，而且排队语义由
+   * RuntimeHost 负责，不该在这里拦。
+   *
+   * best-effort：检查与写入之间仍有窗口，但能挡住绝大多数误覆盖。
+   */
+  async guardExternalWrite(sessionId: string): Promise<'ok' | 'stale'> {
+    if (this.host.isRunning(sessionId)) return 'ok';
+
+    const agent = this.host.getAgent(sessionId);
+    if (!agent) return 'ok';
+
+    const count = (messages: Array<{ role: string }>) =>
+      messages.filter((message) => message.role !== 'system').length;
+
+    const onDisk = count(await this.deps.storage.loadMessages(sessionId));
+    const inMemory = count(agent.getMessages(true));
+    return onDisk > inMemory ? 'stale' : 'ok';
   }
 
   frames(sessionId: string): StreamFrame[] {

@@ -14,10 +14,13 @@ import {
 } from '@plain-agent/domain';
 import type { SessionStorage, PermissionMode, AgentRuntime } from '@plain-agent/domain';
 import { readFileSync, existsSync, mkdirSync } from 'fs';
-import { resolve, join } from 'path';
+import { resolve, join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { AgentManager } from './manager';
 import { buildApp } from './app';
+
+/** 命中的 .env 所在目录，用于解析 WORKSPACE 这类相对路径 */
+let envDir: string | null = null;
 
 /** 从 cwd 向上逐级找 .env（就近优先），再 ~/.plain-agent/.env 兜底 */
 function loadEnv(): void {
@@ -32,6 +35,8 @@ function loadEnv(): void {
   candidates.push(join(homedir(), '.plain-agent', '.env'));
   for (const envPath of candidates) {
     if (!existsSync(envPath)) continue;
+    // 记住命中的 .env 目录：WORKSPACE 的相对路径以它为基准
+    if (!envDir) envDir = dirname(envPath);
     try {
       const content = readFileSync(envPath, 'utf-8');
       for (const line of content.split('\n')) {
@@ -73,12 +78,21 @@ try {
   storage = new MemoryStorage();
 }
 
+/** 工作区根：默认 cwd，可用 WORKSPACE 指到子包（相对路径以 .env 目录为基准） */
+function resolveWorkspace(): string {
+  const raw = process.env.WORKSPACE?.trim();
+  if (!raw) return process.cwd();
+  return isAbsolute(raw) ? raw : resolve(envDir ?? process.cwd(), raw);
+}
+
+const workspace = resolveWorkspace();
+
 const info = {
   model: process.env.MODEL || 'deepseek-chat',
   baseUrl: process.env.BASE_URL,
   toolCount: getBuiltinTools().length + 4, // +4 for subagent tools
   persisted,
-  project: process.cwd(),
+  project: workspace,
 };
 
 function createAgent(sessionId: string): AgentRuntime {
@@ -99,6 +113,7 @@ function createAgent(sessionId: string): AgentRuntime {
     },
     storage,
     sessionId,
+    workspaceRoot: workspace,
     permissionMode: (process.env.PERMISSION_MODE as PermissionMode) || 'trust',
     maxIterations: 150,
     historyManagement: {

@@ -28,7 +28,7 @@ import type {
   TaskVerificationPolicy,
 } from '@plain-agent/domain';
 import { readFileSync, existsSync, mkdirSync } from 'fs';
-import { resolve, join } from 'path';
+import { resolve, join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import App from './components/App';
 import { TUI_SYSTEM_PROMPT } from './prompt';
@@ -37,6 +37,9 @@ import { TUI_SYSTEM_PROMPT } from './prompt';
  * 从 cwd 向上逐级找 .env（就近优先），找不到再用 ~/.plain-agent/.env 兜底。
  * pnpm --filter 启动时 cwd 是包目录，需要向上找才能命中项目根目录的 .env
  */
+/** 命中的 .env 所在目录，用于解析 WORKSPACE 这类相对路径 */
+let envDir: string | null = null;
+
 function loadEnv(): void {
   const candidates: string[] = [];
   let dir = process.cwd();
@@ -49,6 +52,9 @@ function loadEnv(): void {
   candidates.push(join(homedir(), '.plain-agent', '.env'));
   for (const envPath of candidates) {
     if (!existsSync(envPath)) continue;
+    // 记住命中的 .env 所在目录：WORKSPACE 这类相对路径以它为基准，
+    // 否则 `pnpm --filter cli dev`（cwd = cli/）会把 domain 解析成 cli/domain
+    if (!envDir) envDir = dirname(envPath);
     try {
       const content = readFileSync(envPath, 'utf-8');
       for (const line of content.split('\n')) {
@@ -118,12 +124,26 @@ async function loadMcp(): Promise<void> {
   }
 }
 
+/**
+ * 工作区根：默认 cwd，可用 WORKSPACE 指到子包。
+ * monorepo 里把工作区锁到某个包，验证探测才会命中该包自己的 typecheck，
+ * 而不是根目录那条 `pnpm -r typecheck`（全仓跑一遍）。
+ * 相对路径以 .env 所在目录为基准，不受 pnpm --filter 的 cwd 影响。
+ */
+function resolveWorkspace(): string {
+  const raw = process.env.WORKSPACE?.trim();
+  if (!raw) return process.cwd();
+  return isAbsolute(raw) ? raw : resolve(envDir ?? process.cwd(), raw);
+}
+
+const workspace = resolveWorkspace();
+
 const info = {
   model: process.env.MODEL || 'deepseek-chat',
   baseUrl: process.env.BASE_URL,
   toolCount: getBuiltinTools().length + mcpTools.length + 4, // +4 for subagent tools
   persisted,
-  project: process.cwd(),
+  project: workspace,
 };
 
 const sessionAgents = new Map<string, PlainAgent>();
@@ -153,6 +173,7 @@ function createAgent(sessionId?: string): PlainAgent {
     taskStore,
     sessionId,
     systemPrompt: TUI_SYSTEM_PROMPT,
+    workspaceRoot: workspace,
     permissionMode: (process.env.PERMISSION_MODE as PermissionMode) || 'trust',
     maxIterations: 150,
     historyManagement: {
@@ -173,7 +194,7 @@ const taskOrchestrator = new TaskOrchestrator({
   taskStore,
   sessionStorage: storage,
   workerId: `cli-${process.pid}`,
-  workspaceRoot: process.cwd(),
+  workspaceRoot: workspace,
   createAgent: (sessionId) => createAgent(sessionId),
   prepareAgent: (agent) => agent.loadHistory().then(() => undefined),
 });

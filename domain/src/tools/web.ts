@@ -11,6 +11,7 @@
 
 import type { Tool, ToolContext } from '../types';
 import { networkDenialMessage } from '../executor/network';
+import { emitSandboxDenial } from './sandbox-audit';
 
 const TEXT_LIMIT = 50_000;
 const TIMEOUT_MS = 15_000;
@@ -85,7 +86,10 @@ export const webFetchTool: Tool = {
     const url = typeof args?.url === 'string' ? args.url.trim() : '';
     if (!url) return '[Error] url 不能为空';
     const denied = networkDenialMessage(ctx?.sandbox, url);
-    if (denied) return denied;
+    if (denied) {
+      emitSandboxDenial(ctx, { capability: 'network', tool: 'web_fetch', target: url, reason: denied });
+      return denied;
+    }
     let u: URL;
     try {
       u = new URL(url);
@@ -217,7 +221,10 @@ export const webSearchTool: Tool = {
         : provider === 'bing' ? 'https://api.bing.microsoft.com'
           : 'https://html.duckduckgo.com';
     const denied = networkDenialMessage(ctx?.sandbox, providerHost);
-    if (denied) return denied.replace(/未发起请求：.*$/, `未执行搜索（${provider}）`);
+    if (denied) {
+      emitSandboxDenial(ctx, { capability: 'network', tool: 'web_search', target: providerHost, reason: denied });
+      return denied.replace(/未发起请求：.*$/, `未执行搜索（${provider}）`);
+    }
     try {
       const items =
         provider === 'tavily'

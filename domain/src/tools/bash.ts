@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { Tool, ToolContext } from '../types';
+import { SandboxViolationError } from '../executor/types';
+import { emitSandboxDenial } from './sandbox-audit';
 import { killTree, detachedIfPosix } from './process-kill';
 import { createStreamDecoder } from './text-decode';
 import { resolveShell } from './shell';
@@ -178,6 +180,10 @@ export const bashTool: Tool = {
         }
         return cap.text;
       } catch (err) {
+        // 执行边界拒绝（cwd 越界等）：留审计事件，同时保持原有错误文案
+        if (err instanceof SandboxViolationError) {
+          emitSandboxDenial(ctx, { capability: 'exec', tool: 'bash', target: command, reason: err.message });
+        }
         return `Error: ${(err as Error).message}`;
       }
     }

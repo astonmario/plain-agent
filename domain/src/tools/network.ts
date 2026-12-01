@@ -4,6 +4,7 @@
 
 import type { Tool, ToolContext } from '../types.js';
 import { networkDenialMessage } from '../executor/network.js';
+import { emitSandboxDenial } from './sandbox-audit';
 
 export const httpGetTool: Tool = {
   name: 'http_get',
@@ -35,7 +36,10 @@ export const httpGetTool: Tool = {
     const { url, headers = {} } = args as { url: string; headers?: Record<string, string> };
 
     const denied = networkDenialMessage(ctx?.sandbox, url);
-    if (denied) return denied;
+    if (denied) {
+      emitSandboxDenial(ctx, { capability: 'network', tool: 'http_get', target: url, reason: denied });
+      return denied;
+    }
 
     try {
       const response = await fetch(url, {

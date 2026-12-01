@@ -39,6 +39,7 @@
     "test:verification:crash": "tsx test/test-task-verification-crash.ts",
     "test:process": "tsx test/test-task-process-recovery.ts",
     "test:executor": "tsx test/test-executor.ts",
+    "test:executor-contract": "tsx test/test-executor-contract.ts",
     "test:contract": "tsx test/test-runtime-contract.ts",
     "test:approval": "tsx test/test-task-approval.ts",
     "test:wakeup": "tsx test/test-task-wakeup.ts",

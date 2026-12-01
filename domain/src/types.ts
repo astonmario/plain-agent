@@ -67,6 +67,21 @@ export type AgentEvent = AgentEventMeta &
     | { type: 'compression'; level: 1 | 2 | 3; tokensBefore: number; tokensAfter: number }
     | { type: 'session-warning'; reason: 'too-long' | 'frequent-compression'; suggestion: string }
     /**
+     * 沙盒审计：一次工具动作被策略拒绝。
+     * 只用于审计与可观测，不参与任务状态机——工具的拒绝结果仍以错误文案返回给模型。
+     */
+    | {
+        type: 'sandbox-denied';
+        /** 被拒绝的能力 */
+        capability: 'read' | 'write' | 'exec' | 'network';
+        /** 触发拒绝的工具名 */
+        tool: string;
+        /** 目标：文件路径 / 命令 / URL */
+        target: string;
+        /** 可读的拒绝原因 */
+        reason: string;
+      }
+    /**
      * 交互式验证结果（写完就验）。
      * round=0 是本轮首次验证；autoFix 打开时，失败后会以 round=1 再跑一趟修复。
      */

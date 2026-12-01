@@ -8,7 +8,8 @@
 import { readdir, readFile, stat } from 'fs/promises';
 import { join, basename, resolve } from 'path';
 import type { Tool } from '../types';
-import { resolvePath, isIgnored, DEFAULT_IGNORED_PATTERNS } from './paths';
+import { isIgnored, DEFAULT_IGNORED_PATTERNS } from './paths';
+import { resolveAuditedPath } from './sandbox-audit';
 import { decodeFileText } from './text-decode';
 
 // ============ 目录树 explore ============
@@ -106,7 +107,7 @@ export const exploreTool: Tool = {
       const { maxDepth = 3, directoryPath } = args;
       const base = ctx.workspaceRoot ?? process.cwd();
       const abs = directoryPath
-        ? resolvePath(directoryPath, { base, guard: ctx.pathGuard, mode: 'read' })
+        ? resolveAuditedPath(ctx, 'explore', directoryPath, { base, guard: ctx.pathGuard, mode: 'read' })
         : base;
       const ignorePatterns = DEFAULT_IGNORED_PATTERNS;
 
@@ -202,7 +203,7 @@ export const globTool: Tool = {
     try {
       const { pattern, path } = args;
       const base = ctx.workspaceRoot ?? process.cwd();
-      const cwd = path ? resolvePath(path, { base, guard: ctx.pathGuard, mode: 'read' }) : base;
+      const cwd = path ? resolveAuditedPath(ctx, 'glob', path, { base, guard: ctx.pathGuard, mode: 'read' }) : base;
       const regex = globToRegExp(pattern);
       const results: string[] = [];
       await walkFiles(cwd, '', regex, DEFAULT_IGNORED_PATTERNS, results, MAX_RESULTS);
@@ -274,7 +275,7 @@ export const grepTool: Tool = {
       } = args;
 
       const base = ctx.workspaceRoot ?? process.cwd();
-      const target = path ? resolvePath(path, { base, guard: ctx.pathGuard, mode: 'read' }) : base;
+      const target = path ? resolveAuditedPath(ctx, 'grep', path, { base, guard: ctx.pathGuard, mode: 'read' }) : base;
       let regex: RegExp;
       try {
         regex = new RegExp(pattern, case_insensitive ? 'gi' : 'g');

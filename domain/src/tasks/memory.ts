@@ -52,6 +52,9 @@ function clone<T>(value: T): T {
 }
 
 export class MemoryTaskStore implements TaskStore {
+  /** leaseMs 可注入，便于用短租约验证接管行为。 */
+  constructor(private readonly leaseMs = DEFAULT_TASK_LEASE_MS) {}
+
   private tasks = new Map<string, TaskRecord>();
   private events = new Map<string, TaskEventRecord[]>();
   private checkpoints = new Map<string, TaskCheckpoint>();
@@ -261,6 +264,33 @@ export class MemoryTaskStore implements TaskStore {
     return true;
   }
 
+  async releaseAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason = 'released',
+  ): Promise<boolean> {
+    const current = this.tasks.get(taskId);
+    if (!current ||
+        current.status !== 'running' ||
+        current.leaseOwner !== workerId ||
+        current.leaseUntil === undefined ||
+        current.leaseUntil <= Date.now() ||
+        current.attempt !== attempt ||
+        !canTransition(current.status, 'queued')) {
+      return false;
+    }
+    this.tasks.set(taskId, {
+      ...current,
+      status: 'queued',
+      leaseOwner: undefined,
+      leaseUntil: undefined,
+      updatedAt: Date.now(),
+    });
+    await this.appendEvent(taskId, 'task-released', { workerId, attempt, reason });
+    return true;
+  }
+
   async cancelAttempt(
     taskId: string,
     workerId: string,
@@ -279,15 +309,17 @@ export class MemoryTaskStore implements TaskStore {
 
   async claimNext(workerId: string): Promise<TaskRecord | null> {
     const now = Date.now();
-    const task = [...this.tasks.values()]
-      .filter(candidate =>
-        candidate.status === 'queued' ||
-        (CLAIMABLE.has(candidate.status) &&
-          candidate.leaseUntil !== undefined &&
-          candidate.leaseUntil <= now),
-      )
-      .sort((a, b) => a.createdAt - b.createdAt)[0];
-    return task ? this.claim(task.id, workerId, now) : null;
+    // 只找最早可运行的一条，避免对全部任务排序（压测里 claim 是热点路径）。
+    let candidate: TaskRecord | undefined;
+    for (const task of this.tasks.values()) {
+      const claimable = task.status === 'queued' ||
+        (CLAIMABLE.has(task.status) &&
+          task.leaseUntil !== undefined &&
+          task.leaseUntil <= now);
+      if (!claimable) continue;
+      if (!candidate || task.createdAt < candidate.createdAt) candidate = task;
+    }
+    return candidate ? this.claim(candidate.id, workerId, now) : null;
   }
 
   async claimTask(taskId: string, workerId: string): Promise<TaskRecord | null> {
@@ -322,7 +354,7 @@ export class MemoryTaskStore implements TaskStore {
       status: 'running',
       attempt: current.attempt + 1,
       leaseOwner: workerId,
-      leaseUntil: now + DEFAULT_TASK_LEASE_MS,
+      leaseUntil: now + this.leaseMs,
       startedAt: current.startedAt ?? now,
       updatedAt: now,
     };
@@ -340,7 +372,7 @@ export class MemoryTaskStore implements TaskStore {
         current.leaseUntil === undefined ||
         current.leaseUntil <= now ||
         (attempt !== undefined && current.attempt !== attempt)) return false;
-    current.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    current.leaseUntil = now + this.leaseMs;
     current.updatedAt = now;
     return true;
   }
@@ -584,7 +616,7 @@ export class MemoryTaskStore implements TaskStore {
     if (!verification) return null;
 
     current.leaseOwner = workerId;
-    current.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    current.leaseUntil = now + this.leaseMs;
     current.updatedAt = now;
     if (verification.status === 'interrupted') verification.status = 'running';
     await this.appendEvent(taskId, 'verification-claimed', {
@@ -768,7 +800,7 @@ export class MemoryTaskStore implements TaskStore {
 
     task.status = 'running';
     task.leaseOwner = workerId;
-    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.leaseUntil = now + this.leaseMs;
     task.updatedAt = now;
     for (const record of records) {
       const stored = this.processes.get(record.id);
@@ -969,7 +1001,7 @@ export class MemoryTaskStore implements TaskStore {
     if (pending) return null;
     task.status = 'running';
     task.leaseOwner = workerId;
-    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.leaseUntil = now + this.leaseMs;
     task.updatedAt = now;
     await this.appendEvent(taskId, 'status-changed', {
       from: 'waiting_user',
@@ -1018,7 +1050,7 @@ export class MemoryTaskStore implements TaskStore {
     if (unfinished) return null;
     task.status = 'running';
     task.leaseOwner = workerId;
-    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.leaseUntil = now + this.leaseMs;
     task.updatedAt = now;
     await this.appendEvent(taskId, 'status-changed', {
       from: 'waiting_child',

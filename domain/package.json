@@ -46,6 +46,8 @@
     "test:queue": "tsx test/test-queue-contract.ts",
     "test:workers": "tsx test/test-worker-registry.ts",
     "test:pool": "tsx test/test-worker-pool.ts",
+    "test:kill": "tsx test/test-worker-kill.ts",
+    "test:throughput": "tsx test/test-worker-throughput.ts",
     "test:prefs": "tsx test/test-session-preferences.ts",
     "test:verify": "tsx test/test-verify-interactive.ts",
     "test:post-edit": "tsx test/test-post-edit.ts",

@@ -46,7 +46,8 @@ function encode(value: unknown): string {
 }
 
 export class SQLiteTaskStore implements TaskStore {
-  constructor(private readonly db: any) {
+  /** leaseMs 可注入，便于用短租约验证接管行为。 */
+  constructor(private readonly db: any, private readonly leaseMs = DEFAULT_TASK_LEASE_MS) {
     this.initTables();
   }
 
@@ -100,6 +101,9 @@ export class SQLiteTaskStore implements TaskStore {
 
       CREATE INDEX IF NOT EXISTS idx_tasks_claimable
         ON tasks(status, lease_until, updated_at);
+      -- claimNext 按 created_at 排序取最早一条，没有它退化为全表排序。
+      CREATE INDEX IF NOT EXISTS idx_tasks_status_created
+        ON tasks(status, created_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_session
         ON tasks(session_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_tasks_parent
@@ -473,6 +477,41 @@ export class SQLiteTaskStore implements TaskStore {
     }
   }
 
+  async releaseAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason = 'released',
+  ): Promise<boolean> {
+    if (!canTransition('running', 'queued')) return false;
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'queued',
+            lease_owner = NULL,
+            lease_until = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'running'
+          AND lease_owner = ?
+          AND attempt = ?
+          AND lease_until > ?
+      `).run(now, taskId, workerId, attempt, now) as any;
+      if (Number(result?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.insertEvent(taskId, 'task-released', { workerId, attempt, reason }, now);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   async cancelAttempt(
     taskId: string,
     workerId: string,
@@ -610,7 +649,7 @@ export class SQLiteTaskStore implements TaskStore {
 
   private async claimRow(taskId: string, workerId: string): Promise<TaskRecord | null> {
     const now = Date.now();
-    const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    const leaseUntil = now + this.leaseMs;
     // IMMEDIATE 事务串行化竞争中的 claim，确保只有一个 worker 能递增 attempt 并取得租约。
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -684,7 +723,7 @@ export class SQLiteTaskStore implements TaskStore {
   async renewLease(taskId: string, workerId: string, attempt?: number): Promise<boolean> {
     const now = Date.now();
     const attemptClause = attempt === undefined ? '' : 'AND attempt = ?';
-    const params: unknown[] = [now + DEFAULT_TASK_LEASE_MS, now, taskId, workerId];
+    const params: unknown[] = [now + this.leaseMs, now, taskId, workerId];
     if (attempt !== undefined) params.push(attempt);
     params.push(now);
     const result = this.db.prepare(`
@@ -757,7 +796,7 @@ export class SQLiteTaskStore implements TaskStore {
    */
   async wakeProcessWait(taskId: string, workerId: string): Promise<ProcessWakeResult | null> {
     const now = Date.now();
-    const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    const leaseUntil = now + this.leaseMs;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const task = await this.getTask(taskId);
@@ -1054,7 +1093,7 @@ export class SQLiteTaskStore implements TaskStore {
   /** waiting_user -> running：用户已决策，接管租约继续同一次 attempt。 */
   async wakeFromUser(taskId: string, workerId: string): Promise<TaskRecord | null> {
     const now = Date.now();
-    const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    const leaseUntil = now + this.leaseMs;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const task = await this.getTask(taskId);
@@ -1141,7 +1180,7 @@ export class SQLiteTaskStore implements TaskStore {
   /** waiting_child -> running：子任务都结束后接管租约。 */
   async wakeFromChild(taskId: string, workerId: string): Promise<TaskRecord | null> {
     const now = Date.now();
-    const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    const leaseUntil = now + this.leaseMs;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const task = await this.getTask(taskId);
@@ -1810,7 +1849,7 @@ export class SQLiteTaskStore implements TaskStore {
         return null;
       }
 
-      const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+      const leaseUntil = now + this.leaseMs;
       const updated = this.db.prepare(`
         UPDATE tasks
         SET lease_owner = ?, lease_until = ?, updated_at = ?

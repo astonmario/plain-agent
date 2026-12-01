@@ -91,7 +91,7 @@ export class TaskStoreQueue implements WorkQueue {
   }
 
   async release(lease: TaskLease): Promise<boolean> {
-    // 归还语义就是「不判定失败的重排队」，复用同一套 fencing 校验。
-    return this.store.retryAttempt(lease.taskId, lease.workerId, lease.attempt, 'released');
+    // 归还语义：任务重新排队，但不写 error、不判定失败。
+    return this.store.releaseAttempt(lease.taskId, lease.workerId, lease.attempt, 'released');
   }
 }

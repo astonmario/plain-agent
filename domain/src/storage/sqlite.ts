@@ -28,12 +28,14 @@ export class SQLiteStorage implements SessionStorage {
 
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA foreign_keys = ON;');
+    // 多 worker 共库时写锁会竞争；给够等待时间，避免直接抛 SQLITE_BUSY。
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initTables();
   }
 
   /** Create a task store backed by this storage's database connection. */
-  getTaskStore(): TaskStore {
-    return new SQLiteTaskStore(this.db);
+  getTaskStore(leaseMs?: number): TaskStore {
+    return new SQLiteTaskStore(this.db, leaseMs);
   }
 
   private initTables(): void {

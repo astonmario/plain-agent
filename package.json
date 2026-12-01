@@ -34,6 +34,8 @@
     "test:queue": "pnpm --filter @plain-agent/domain test:queue",
     "test:workers": "pnpm --filter @plain-agent/domain test:workers",
     "test:pool": "pnpm --filter @plain-agent/domain test:pool",
+    "test:kill": "pnpm --filter @plain-agent/domain test:kill",
+    "test:throughput": "pnpm --filter @plain-agent/domain test:throughput",
     "test:cli-task": "pnpm --filter @plain-agent/cli test:task",
     "test:subagent:e2e": "pnpm --filter @plain-agent/domain test:subagent:e2e"
   },

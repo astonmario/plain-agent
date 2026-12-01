@@ -173,9 +173,18 @@ async function exerciseQueue(name: string, store: TaskStore): Promise<void> {
   const releasedLease = await queue.claim('worker-g', { taskId: released.id });
   assert(releasedLease, `${name}: released task is claimed`);
   assert(await queue.release(releasedLease), `${name}: release returns the lease`);
+  const releasedTask = await store.getTask(released.id);
   assert(
-    (await store.getTask(released.id))?.status === 'queued',
+    releasedTask?.status === 'queued',
     `${name}: released task is queued again`,
+  );
+  assert(
+    releasedTask?.error === undefined,
+    `${name}: release does not pollute the error field`,
+  );
+  assert(
+    (await store.listEvents(released.id)).some(event => event.type === 'task-released'),
+    `${name}: release appends a task-released event`,
   );
   const reclaimed = await queue.claim('worker-h', { taskId: released.id });
   assert(reclaimed?.attempt === 2, `${name}: released task is claimable again`);

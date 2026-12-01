@@ -73,6 +73,11 @@ export interface TaskStore {
   ): Promise<boolean>;
   /** Requeue only the exact attempt that still owns the lease. */
   retryAttempt(taskId: string, workerId: string, attempt: number, error: string): Promise<boolean>;
+  /**
+   * running -> queued：worker 主动归还租约，不判定失败、不写 error。
+   * 与 retryAttempt 的区别只在语义（记录 task-released 事件而不是复用失败原因）。
+   */
+  releaseAttempt(taskId: string, workerId: string, attempt: number, reason?: string): Promise<boolean>;
   /** Cancel only the exact attempt that still owns the lease. */
   cancelAttempt(taskId: string, workerId: string, attempt: number, result?: unknown): Promise<boolean>;
 

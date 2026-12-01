@@ -223,7 +223,8 @@ async function main(): Promise<void> {
   // 子命令：task（长任务观察/恢复/取消/审批）
   if (argv[0] === 'task') {
     const needsModel = argv[1] === 'resume' ||
-      ((argv[1] === 'approve' || argv[1] === 'reject') && !argv.includes('--no-resume'));
+      ((argv[1] === 'approve' || argv[1] === 'reject' || argv[1] === 'answer') &&
+        !argv.includes('--no-resume'));
     if (needsModel) requireApiKey();
     const { handleTaskCommand } = await import('./commands/task');
     await handleTaskCommand(argv.slice(1), {

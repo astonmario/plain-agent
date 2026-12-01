@@ -17,12 +17,13 @@ pnpm cli task cancel <id>
 pnpm cli task approvals [--all] [--json]
 pnpm cli task approve <审批 ID> [--no-resume]
 pnpm cli task reject  <审批 ID> [--no-resume]
+pnpm cli task answer  <审批 ID> <回答文本> [--answer "…" ...] [--no-resume]
 pnpm cli task help
 ```
 
 - `<id>` / `<审批 ID>` 支持唯一前缀（列表里显示的 8 位）。
 - `list` / `status` / `approvals` / `help` **不需要 API Key**；
-  `resume`、`approve`、`reject` 会继续跑模型，需要 `API_KEY`（加 `--no-resume` 只落库，不需要）。
+  `resume`、`approve`、`reject`、`answer` 会继续跑模型，需要 `API_KEY`（加 `--no-resume` 只落库，不需要）。
 - 任务库按启动时的 `cwd` 分：`pnpm cli` 从仓库根启动时实际 cwd 是 `cli/`，
   所以库文件是 `~/.plain-agent/projects/D--project-plain-agent-cli.db`。
   `task list` 末尾会打印当前库路径。
@@ -84,6 +85,20 @@ pnpm cli task approve 3f2a1b9c --no-resume   # 只记录决定，稍后手动 re
 - 恢复时复用**同一个** tool call（不重新生成 callId），所以批准后执行的就是当初那个命令；
 - 决策会同时登记一条持久化唤醒（`approval_granted` / `approval_rejected`），
   即使本次 CLI 进程在恢复前退出，下次启动 `recover()` 也会把任务推进下去。
+
+### 回答 Agent 的提问（`ask_question`）
+
+`ask_question` 在持久任务里同样走 `waiting_user`，但审批类型是 `question`：
+
+```powershell
+pnpm cli task approvals                       # 提问会显示 kind=question 和问题正文
+pnpm cli task answer 13102454 "方案 A"         # 单问题：直接给文本
+pnpm cli task answer 13102454 --answer "方案 A" --answer "先不动数据库"   # 多问题：按顺序
+```
+
+- 回答会以 JSON 数组落库（`answerJson`），恢复时工具直接读取，**不会重复提问**；
+- 权限审批不能用 `answer`（会提示「不是提问」），提问也不能用 `approve` 代替；
+- 回答后同样登记 `approval_granted` 唤醒并继续任务。
 
 ## 测试
 

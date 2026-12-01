@@ -744,8 +744,8 @@ tool needs approval (permissionMode='ask' + dangerous + 有 TaskStore)
 
 ### 13.4 与计划的偏差
 
-1. **只接入了 permission 路径**：`ask_question`（question 类）仍是进程内 `registerInteraction`，进程重启会丢。
-   表结构、`kind='question'`、`questionsJson`/`answerJson` 已经预留，接线在下一批（需要 loop 层把「工具在等回答」也变成可 park 的边界）。
+1. **审批与提问共用一张表**：question 类在 §16 补上了（`permissionCheck` 里先于工具执行拦截，
+   工具恢复时直接读取已落库答案）。
 2. **决策后由唤醒器推进**：`decideApproval` 之后由调用方登记 `approval_granted/approval_rejected` 唤醒，
    唤醒器 drain 时统一调用 `resume()`（见 §14）。
 3. **CLI 是当前唯一审批入口**：Desktop 侧还没有审批 UI，所以桌面端 `permissionMode='ask'` 的任务会停在 `waiting_user`，
@@ -869,6 +869,51 @@ pnpm build（electron-vite）       passed
 ### 15.5 仍未实现
 
 - Server 任务 API（`server/src/manager.ts` 仍是会话级内存队列）；
-- `ask_question` 的提问类 `waiting_user`（面板已能展示 `kind='question'`，但没有生产者）；
 - 全局审批角标/系统通知（面板内轮询，不弹通知）；
 - 任务面板的 Desktop 自动化测试（当前只有 typecheck + 构建验证，逻辑层由 domain 测试覆盖）。
+
+---
+
+## 16. P3-C.2 `ask_question` 持久化（2026-12-01）
+
+提问类的人工输入也走 `waiting_user` 了：桌面端在任务面板里直接回答，CLI 用 `task answer`。
+
+### 16.1 机制
+
+```text
+模型调用 ask_question
+  -> permissionCheck 里先于工具执行拦截（tool.name === 'ask_question'）
+  -> createApproval(kind='question', questions, callId)   [pending]
+  -> throw ApprovalRequiredError -> turn.status='waiting_user'
+  -> 用户回答：CLI `task answer` / 面板输入框
+  -> decideApproval(allowed, answer=[...]) + 唤醒
+  -> resume 从 checkpoint 重放同一个 tool call
+  -> permissionCheck 看到 allowed -> 放行
+  -> ask_question 工具从库里读到 answerJson，直接返回 Q/A，不再阻塞
+```
+
+要点：
+
+- 拦截点放在 `permissionCheck`（工具执行之前），因为这个位置的异常能冒泡到编排器，
+  而工具内部的 await 只会把 turn 挂死；
+- 答案以 JSON 数组落库，恢复时按问题顺序格式化；不再依赖进程内 `registerInteraction`；
+- 交互式会话（无 TaskStore）保持原行为：工具照旧阻塞等待 `submitInteractionAnswer`；
+- 权限审批和提问共用 `task_approvals`，`kind` 区分，`approve/reject` 与 `answer` 分别校验类型。
+
+### 16.2 入口
+
+- 桌面端：任务面板里 question 类审批显示问题正文 + 选项 + 输入框，多问题逐个回答；
+- CLI：`pnpm cli task answer <审批 ID> "回答"`，多问题用重复 `--answer`。
+
+### 16.3 验收
+
+```text
+domain test:approval                 passed（含 ask_question 读取已落库答案，memory + sqlite）
+cli test:task                        42/42（含 task answer 与类型校验）
+pnpm -r typecheck                    passed
+```
+
+### 16.4 仍未实现
+
+- 提问的选项多选（`multiSelect`）在面板里按单选处理，多选用文本回答；
+- 提问超时语义：持久任务不再走 10 分钟进程内超时，改由审批 TTL（24h）约束。

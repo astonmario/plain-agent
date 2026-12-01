@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 桌面端 IPC 共享类型
  * preload 和 renderer 共同引用，避免跨环境依赖
  */
@@ -119,7 +119,11 @@ export interface DesktopAPI {
   listTasks(limit?: number): Promise<TaskRecord[]>;
   getTaskDetail(taskId: string): Promise<TaskDetail | null>;
   listPendingApprovals(): Promise<TaskApprovalRecord[]>;
-  decideApproval(approvalId: string, status: 'allowed' | 'denied'): Promise<TaskActionResult>;
+  decideApproval(
+    approvalId: string,
+    status: 'allowed' | 'denied',
+    answer?: string[],
+  ): Promise<TaskActionResult>;
   cancelTask(taskId: string): Promise<boolean>;
   resumeTask(taskId: string): Promise<TaskActionResult>;
 

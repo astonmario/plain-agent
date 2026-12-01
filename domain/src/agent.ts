@@ -482,6 +482,7 @@ export class PlainAgent extends EventEmitter {
       },
       jobs: this.jobs, // bash 后台任务注册表
       processTracker: this.getProcessTracker(), // P3-B：后台进程生命周期落库
+      taskStore: this.getTaskStore(), // P3-C：ask_question 读取已落库的回答
       skills, // 可用技能注册表（use_skill / create_skill 用）
       subagentRuntime: this.subagentRuntime, // 子 Agent 运行时（spawn_subagent 等工具用）
     };
@@ -851,6 +852,7 @@ export class PlainAgent extends EventEmitter {
         this.checkPermission(tool, args, { taskId: context.taskId, callId }),
       jobs: this.jobs,
       processTracker: this.getProcessTracker(),
+      taskStore: this.getTaskStore(),
       skills,
       subagentRuntime: this.subagentRuntime,
     };
@@ -1277,6 +1279,12 @@ export class PlainAgent extends EventEmitter {
   ): Promise<boolean> {
     const mode = this.permissionContext.mode;
 
+    // ask_question 不用等危险工具判断：它在持久任务里走「落库提问 -> waiting_user」，
+    // 交互式会话（没有 TaskStore）保持原来的进程内 interaction。
+    if (tool.name === 'ask_question') {
+      return this.handleQuestionApproval(tool, args, options);
+    }
+
     // trust 模式：全部允许
     if (mode === 'trust') {
       return true;
@@ -1311,6 +1319,50 @@ export class PlainAgent extends EventEmitter {
     }
 
     return true;
+  }
+
+  /**
+   * P3-C：ask_question 的持久化问答。
+   *
+   * - 没有持久任务：返回 true，工具走原来的进程内 interaction（行为不变）；
+   * - 已有 allowed 审批：返回 true，工具从库里读取答案直接返回（不再阻塞）；
+   * - 已有 pending 审批：抛出同一 approvalId（不重复提问）；
+   * - denied / expired：拒绝，工具不执行；
+   * - 没有审批：落库后抛出 ApprovalRequiredError，任务转 waiting_user。
+   */
+  private async handleQuestionApproval(
+    tool: any,
+    args: any,
+    options: { taskId?: string; callId?: string },
+  ): Promise<boolean> {
+    const store = this.getTaskStore();
+    if (!store || !options.taskId || !options.callId) return true;
+    const task = await store.getTask(options.taskId);
+    if (!task) return true;
+    if (task.status !== 'running' && task.status !== 'verifying') return true;
+
+    const existing = await store.findApprovalForCall(task.id, task.attempt, options.callId);
+    if (existing) {
+      if (existing.status === 'pending') {
+        throw new ApprovalRequiredError(existing.id, tool.name, options.callId);
+      }
+      return existing.status === 'allowed';
+    }
+
+    const approval = await store.createApproval({
+      taskId: task.id,
+      attempt: task.attempt,
+      kind: 'question',
+      tool: tool.name,
+      questions: args?.questions ?? [],
+      callId: options.callId,
+    });
+    this.emitEvent({
+      type: 'thinking',
+      content: `等待用户回答（approval ${approval.id.slice(0, 8)}），任务转入 waiting_user`,
+      timestamp: Date.now(),
+    });
+    throw new ApprovalRequiredError(approval.id, tool.name, options.callId);
   }
 
   /**

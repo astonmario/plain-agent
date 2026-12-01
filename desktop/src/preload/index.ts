@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Preload 脚本
  * 通过 contextBridge 将主进程能力安全地暴露给渲染进程
  */
@@ -16,7 +16,7 @@ const api: DesktopAPI = {
   listTasks: (limit) => ipcRenderer.invoke('tasks:list', limit),
   getTaskDetail: (taskId) => ipcRenderer.invoke('tasks:getDetail', taskId),
   listPendingApprovals: () => ipcRenderer.invoke('tasks:pendingApprovals'),
-  decideApproval: (approvalId, status) => ipcRenderer.invoke('tasks:decideApproval', approvalId, status),
+  decideApproval: (approvalId, status, answer) => ipcRenderer.invoke('tasks:decideApproval', approvalId, status, answer),
   cancelTask: (taskId) => ipcRenderer.invoke('tasks:cancel', taskId),
   resumeTask: (taskId) => ipcRenderer.invoke('tasks:resume', taskId),
 

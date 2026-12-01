@@ -77,6 +77,24 @@ function parseArgs(argsJson?: string): string {
   }
 }
 
+interface QuestionItem {
+  question: string;
+  header?: string;
+  options?: string[];
+  multiSelect?: boolean;
+}
+
+/** 审批里的 questions 载荷（ask_question 落库时为数组；兼容单个对象） */
+function parseQuestions(questionsJson?: string): QuestionItem[] {
+  if (!questionsJson) return [];
+  try {
+    const parsed = JSON.parse(questionsJson) as QuestionItem | QuestionItem[];
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return [];
+  }
+}
+
 function statusLabel(status: string): string {
   return `${STATUS_ICON[status] ?? '·'} ${status}`;
 }
@@ -90,6 +108,8 @@ export function TasksModal({ client, onClose }: TasksModalProps) {
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string>('');
   const [error, setError] = useState<string>('');
+  /** ask_question 类审批的输入（approvalId -> 各问题的答案） */
+  const [answers, setAnswers] = useState<Record<string, string[]>>({});
   const selectedRef = useRef<string | null>(null);
 
   selectedRef.current = selectedId;
@@ -133,14 +153,21 @@ export function TasksModal({ client, onClose }: TasksModalProps) {
     }
   };
 
-  const decide = async (approval: TaskApprovalRecord, status: 'allowed' | 'denied') => {
+  const decide = async (
+    approval: TaskApprovalRecord,
+    status: 'allowed' | 'denied',
+    answer?: string[],
+  ) => {
     if (typeof client.decideApproval !== 'function') return;
     setBusy(approval.id);
     setMessage('');
     try {
-      const result: TaskActionResult = await client.decideApproval(approval.id, status);
+      const result: TaskActionResult = await client.decideApproval(approval.id, status, answer);
+      const action = approval.kind === 'question'
+        ? (status === 'allowed' ? '已提交回答' : '已拒绝回答')
+        : (status === 'allowed' ? '已批准' : '已拒绝');
       setMessage(result.ok
-        ? `${status === 'allowed' ? '已批准' : '已拒绝'}：${approval.tool ?? approval.kind}（任务会继续执行）`
+        ? `${action}：${approval.tool ?? approval.kind}（任务会继续执行）`
         : `未生效：${result.message ?? '未知原因'}`);
       await refresh();
     } catch (err) {
@@ -270,31 +297,98 @@ export function TasksModal({ client, onClose }: TasksModalProps) {
                   {pendingForSelected.length > 0 && (
                     <section>
                       <div className="tasks-section-title">待审批（{pendingForSelected.length}）</div>
-                      {pendingForSelected.map(approval => (
-                        <div key={approval.id} className="tasks-approval-card">
-                          <div className="tasks-approval-head">
-                            <strong>{approval.tool ?? approval.kind}</strong>
-                            <span className="tasks-time">过期 {formatTime(approval.expiresAt)}</span>
+                      {pendingForSelected.map(approval => {
+                        const questions = approval.kind === 'question'
+                          ? parseQuestions(approval.questionsJson)
+                          : [];
+                        const current = answers[approval.id] ?? questions.map(() => '');
+                        const setAnswer = (index: number, value: string) => {
+                          setAnswers(prev => {
+                            const next = [...(prev[approval.id] ?? questions.map(() => ''))];
+                            next[index] = value;
+                            return { ...prev, [approval.id]: next };
+                          });
+                        };
+                        const canSubmit = questions.length > 0 &&
+                          current.slice(0, questions.length).every(value => value.trim().length > 0);
+
+                        return (
+                          <div key={approval.id} className="tasks-approval-card">
+                            <div className="tasks-approval-head">
+                              <strong>{approval.kind === 'question' ? 'Agent 提问' : (approval.tool ?? approval.kind)}</strong>
+                              <span className="tasks-time">过期 {formatTime(approval.expiresAt)}</span>
+                            </div>
+
+                            {questions.length === 0 && (
+                              <code className="tasks-approval-args">{truncate(parseArgs(approval.argsJson), 220)}</code>
+                            )}
+
+                            {questions.map((item, index) => (
+                              <div key={index} className="tasks-question">
+                                <div className="tasks-question-text">{item.question}</div>
+                                {item.options && item.options.length > 0 && (
+                                  <div className="tasks-question-options">
+                                    {item.options.map(option => (
+                                      <button
+                                        key={option}
+                                        type="button"
+                                        className={`tasks-option${current[index] === option ? ' selected' : ''}`}
+                                        onClick={() => setAnswer(index, option)}
+                                      >
+                                        {option}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                                <input
+                                  className="tasks-question-input"
+                                  value={current[index] ?? ''}
+                                  placeholder="输入回答（或点选上面的选项）"
+                                  onChange={event => setAnswer(index, event.target.value)}
+                                />
+                              </div>
+                            ))}
+
+                            <div className="tasks-approval-actions">
+                              {questions.length > 0 ? (
+                                <>
+                                  <button
+                                    className="btn-primary"
+                                    disabled={busy === approval.id || !canSubmit}
+                                    onClick={() => void decide(approval, 'allowed', current.slice(0, questions.length))}
+                                  >
+                                    提交回答
+                                  </button>
+                                  <button
+                                    className="btn-secondary"
+                                    disabled={busy === approval.id}
+                                    onClick={() => void decide(approval, 'denied')}
+                                  >
+                                    拒绝回答
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    className="btn-primary"
+                                    disabled={busy === approval.id}
+                                    onClick={() => void decide(approval, 'allowed')}
+                                  >
+                                    批准
+                                  </button>
+                                  <button
+                                    className="btn-secondary"
+                                    disabled={busy === approval.id}
+                                    onClick={() => void decide(approval, 'denied')}
+                                  >
+                                    拒绝
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </div>
-                          <code className="tasks-approval-args">{truncate(parseArgs(approval.argsJson), 220)}</code>
-                          <div className="tasks-approval-actions">
-                            <button
-                              className="btn-primary"
-                              disabled={busy === approval.id}
-                              onClick={() => void decide(approval, 'allowed')}
-                            >
-                              批准
-                            </button>
-                            <button
-                              className="btn-secondary"
-                              disabled={busy === approval.id}
-                              onClick={() => void decide(approval, 'denied')}
-                            >
-                              拒绝
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </section>
                   )}
 

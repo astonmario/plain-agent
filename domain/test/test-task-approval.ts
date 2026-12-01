@@ -15,12 +15,13 @@ import { randomUUID } from 'crypto';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { mkdtempSync } from 'fs';
-import { MemoryStorage, SQLiteStorage, TaskOrchestrator } from '../src';
+import { askQuestionTool, MemoryStorage, SQLiteStorage, TaskOrchestrator } from '../src';
 import type {
   PlainAgent,
   SessionStorage,
   TaskApprovalRecord,
   TaskStore,
+  ToolContext,
 } from '../src';
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -344,6 +345,44 @@ async function testCoordinatorWakesDecidedTask(): Promise<void> {
   h.orchestrator.shutdown();
 }
 
+async function testAskToolUsesPersistedAnswer(kind: 'memory' | 'sqlite'): Promise<void> {
+  console.log(`\n[${kind} ask_question 读取已落库的回答]`);
+  const h = makeHarness(kind);
+  const taskId = await seedRunningTask(h);
+  const claimed = await h.store.claimTask(taskId, 'worker-ask');
+  assert(claimed, 'claim 成功');
+  const callId = 'call-ask-1';
+  const questions = [{ question: '选哪个方案？', options: ['方案 A', '方案 B'] }];
+
+  const approval = await h.store.createApproval({
+    taskId,
+    attempt: claimed.attempt,
+    kind: 'question',
+    tool: 'ask_question',
+    questions,
+    callId,
+  });
+  await h.store.decideApproval(approval.id, {
+    status: 'allowed',
+    decidedBy: 'cli',
+    answer: ['方案 A'],
+  });
+
+  const ctx = {
+    signal: new AbortController().signal,
+    sessionId: h.sessionId,
+    taskId,
+    toolCallId: callId,
+    emitEvent: () => {},
+    taskStore: h.store,
+  } as unknown as ToolContext;
+
+  const output = await askQuestionTool.handler({ questions }, ctx);
+  assert(output.includes('Q: 选哪个方案？'), `回答包含问题，实际 ${output}`);
+  assert(output.includes('A: 方案 A'), `回答包含已落库答案，实际 ${output}`);
+  h.orchestrator.shutdown();
+}
+
 async function main(): Promise<void> {
   try {
     for (const kind of ['memory', 'sqlite'] as const) {
@@ -352,6 +391,8 @@ async function main(): Promise<void> {
       await testParkAndWake(kind);
       await testOrchestratorWaitingUser(kind);
     }
+    await testAskToolUsesPersistedAnswer('memory');
+    await testAskToolUsesPersistedAnswer('sqlite');
     await testRestartFindsPending();
     await testCoordinatorWakesDecidedTask();
     console.log('\n✅ 全部 P3-C 审批测试通过');

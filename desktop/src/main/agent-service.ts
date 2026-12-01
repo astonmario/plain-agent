@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Agent 服务封装
  * 在主进程中实例化并管理 PlainAgent 生命周期
  * 支持多会话（每个会话一个 PlainAgent 实例），SQLite 持久化
@@ -386,6 +386,7 @@ export class AgentService {
   async decideApproval(
     approvalId: string,
     status: 'allowed' | 'denied',
+    answer?: string[],
   ): Promise<TaskActionResult> {
     const approval = await this.taskStore.getApproval(approvalId);
     if (!approval) return { ok: false, message: '审批不存在' };
@@ -393,6 +394,7 @@ export class AgentService {
     const decided = await this.taskStore.decideApproval(approvalId, {
       status,
       decidedBy: 'desktop',
+      answer,
     });
     if (!decided) {
       return { ok: false, message: '审批已决策或已过期', taskId: approval.taskId };

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * API 客户端抽象层
  *
  * 定义统一接口，桌面端和 Web 端分别实现：
@@ -178,7 +178,7 @@ export interface AgentClient {
   listTasks?(limit?: number): Promise<TaskRecord[]>;
   getTaskDetail?(taskId: string): Promise<TaskDetail | null>;
   listPendingApprovals?(): Promise<TaskApprovalRecord[]>;
-  decideApproval?(approvalId: string, status: 'allowed' | 'denied'): Promise<TaskActionResult>;
+  decideApproval?(approvalId: string, status: 'allowed' | 'denied', answer?: string[]): Promise<TaskActionResult>;
   cancelTask?(taskId: string): Promise<boolean>;
   resumeTask?(taskId: string): Promise<TaskActionResult>;
 

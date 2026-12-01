@@ -99,9 +99,12 @@ function registerIpcHandlers(): void {
     return agentService!.listPendingApprovals();
   });
 
-  ipcMain.handle('tasks:decideApproval', (_e, approvalId: string, status: 'allowed' | 'denied') => {
-    return agentService!.decideApproval(approvalId, status);
-  });
+  ipcMain.handle(
+    'tasks:decideApproval',
+    (_e, approvalId: string, status: 'allowed' | 'denied', answer?: string[]) => {
+      return agentService!.decideApproval(approvalId, status, answer);
+    },
+  );
 
   ipcMain.handle('tasks:cancel', (_e, taskId: string) => {
     return agentService!.cancelTask(taskId);

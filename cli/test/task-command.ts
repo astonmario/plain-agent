@@ -131,6 +131,14 @@ async function seed(store: TaskStore, sessionId: string): Promise<Record<string,
     args: { command: 'rm -rf /tmp/build' },
     callId: 'call_approval',
   });
+  const question = await store.createApproval({
+    taskId: waitingUser.id,
+    attempt: 1,
+    kind: 'question',
+    tool: 'ask_question',
+    questions: [{ question: '选哪个方案？', options: ['方案 A', '方案 B'] }],
+    callId: 'call_question',
+  });
   await store.updateTask(waitingUser.id, {
     status: 'waiting_user', leaseOwner: undefined, leaseUntil: undefined, updatedAt: now,
   });
@@ -142,6 +150,7 @@ async function seed(store: TaskStore, sessionId: string): Promise<Record<string,
     running: running.id,
     waitingUser: waitingUser.id,
     approval: approval.id,
+    question: question.id,
   };
 }
 
@@ -244,6 +253,20 @@ async function main(): Promise<void> {
   const rejected = await withCapture(() =>
     handleTaskCommand(['reject', '99999999'], deps));
   assert(rejected.includes('找不到审批'), '未知审批 ID 给出提示');
+
+  console.log('\n[task answer]');
+  const answered = await withCapture(() =>
+    handleTaskCommand(['answer', ids.question.slice(0, 8), '方案 A'], deps));
+  assert(answered.includes('已回答审批'), '回答成功');
+  const questionAfter = await store.getApproval(ids.question);
+  assert(questionAfter?.status === 'allowed', `提问状态 allowed，实际 ${questionAfter?.status}`);
+  assert((questionAfter?.answerJson ?? '').includes('方案 A'), '答案已落库');
+  assert(questionAfter?.decidedBy === 'cli', '记录回答人');
+
+  console.log('\n[task answer 用于权限审批]');
+  const wrongKind = await withCapture(() =>
+    handleTaskCommand(['answer', ids.approval.slice(0, 8), 'x'], deps));
+  assert(wrongKind.includes('不是提问'), '权限审批不能用 answer');
 
   console.log(`\n结果：${passed} 通过，${failed} 失败`);
   // 上面的「找不到」用例会设置非零退出码，这里按最终结果覆盖

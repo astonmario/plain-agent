@@ -134,6 +134,11 @@ export interface ToolContext {
    * 只有存在持久任务时才有值；交互式会话保持纯内存行为。
    */
   processTracker?: import('./tools/jobs').JobProcessTracker;
+  /**
+   * 当前任务的持久化存储（有持久任务时才有值）。
+   * ask_question 用它读取已落库的回答，避免重复提问。
+   */
+  taskStore?: import('./tasks/store').TaskStore;
   /** Windows 上 Git Bash 路径（可选，用于 bash 工具） */
   gitBashPath?: string;
   /** 可用技能注册表（agent 每次提交任务时构建；use_skill 用） */

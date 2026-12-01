@@ -553,9 +553,10 @@ async function decideApprovalCommand(
   args: string[],
   deps: TaskCommandDeps,
   status: 'allowed' | 'denied',
+  options: { answer?: string[]; label?: string } = {},
 ): Promise<void> {
-  const verb = status === 'allowed' ? '批准' : '拒绝';
-  const command = status === 'allowed' ? 'approve' : 'reject';
+  const verb = options.label ?? (status === 'allowed' ? '批准' : '拒绝');
+  const command = options.label ? 'answer' : status === 'allowed' ? 'approve' : 'reject';
   const id = args.find(arg => !arg.startsWith('--'));
   if (!id) {
     console.error('错误: 缺少审批 ID');
@@ -572,6 +573,7 @@ async function decideApprovalCommand(
   const decided = await deps.taskStore.decideApproval(approval.id, {
     status,
     decidedBy: 'cli',
+    answer: options.answer,
   });
   if (!decided) {
     const current = await deps.taskStore.getApproval(approval.id);
@@ -619,7 +621,50 @@ async function decideApprovalCommand(
   }
 }
 
-function readFlag(args: string[], name: string): string | undefined {  const eq = args.find(arg => arg.startsWith(`--${name}=`));
+/** task answer：回答 ask_question 落库的问题，然后唤醒任务继续。 */
+async function taskAnswerCommand(args: string[], deps: TaskCommandDeps): Promise<void> {
+  const answers: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--answer' && args[i + 1] !== undefined) {
+      answers.push(args[++i]);
+    } else if (arg.startsWith('--answer=')) {
+      answers.push(arg.slice('--answer='.length));
+    }
+  }
+
+  const positional = args.filter(arg => !arg.startsWith('--'));
+  const id = positional[0];
+  const freeText = positional.slice(1).join(' ').trim();
+  if (answers.length === 0 && freeText) answers.push(freeText);
+
+  if (!id || answers.length === 0) {
+    console.error('错误: 缺少审批 ID 或回答内容');
+    console.log('用法: pnpm cli task answer <审批 ID> <回答文本>');
+    console.log('      pnpm cli task answer <审批 ID> --answer "第一个问题" --answer "第二个问题"');
+    process.exitCode = 1;
+    return;
+  }
+
+  const approval = await resolveApprovalId(deps.taskStore, id);
+  if (!approval) {
+    process.exitCode = 1;
+    return;
+  }
+  if (approval.kind !== 'question') {
+    console.error(`❌ 审批 ${approval.id.slice(0, 8)} 是 ${approval.kind} 类型，不是提问；请用 approve / reject。`);
+    process.exitCode = 1;
+    return;
+  }
+
+  await decideApprovalCommand([approval.id, ...(args.includes('--no-resume') ? ['--no-resume'] : [])], deps, 'allowed', {
+    answer: answers,
+    label: '回答',
+  });
+}
+
+function readFlag(args: string[], name: string): string | undefined {
+  const eq = args.find(arg => arg.startsWith(`--${name}=`));
   if (eq) return eq.slice(name.length + 3);
   const index = args.indexOf(`--${name}`);
   if (index >= 0 && args[index + 1] && !args[index + 1].startsWith('--')) {
@@ -643,6 +688,7 @@ Plain Agent - 长任务管理
   task approvals [--all] [--json]
   task approve   <审批 ID> [--no-resume]
   task reject    <审批 ID> [--no-resume]
+  task answer    <审批 ID> <回答文本> [--answer "…" ...] [--no-resume]
 
 参数:
   <id>          任务 ID，支持唯一前缀（如 3f2a1b9c）
@@ -661,8 +707,7 @@ Plain Agent - 长任务管理
   · 状态含义：
       running          正在执行（持有租约）
       waiting_process  等待后台进程结束（不持有租约，会自动唤醒）
-      waiting_user     等待审批或回答（不持有租约，决定后自动唤醒）
-      verifying        验证检查执行中
+      waiting_user     等待审批或回答（不持有租约，决定后自动唤醒）      verifying        验证检查执行中
       blocked          无法证明可安全恢复，需要人工确认
 ${deps.dbPath ? `\n任务库: ${deps.dbPath}\n` : ''}`);
     return;
@@ -689,6 +734,9 @@ ${deps.dbPath ? `\n任务库: ${deps.dbPath}\n` : ''}`);
       return;
     case 'reject':
       await decideApprovalCommand(args.slice(1), deps, 'denied');
+      return;
+    case 'answer':
+      await taskAnswerCommand(args.slice(1), deps);
       return;
     default:
       console.error(`错误: 未知子命令 "${subcommand}"`);

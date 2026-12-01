@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 桌面端 API 客户端（Electron IPC）
  *
  * 将 window.desktopAPI 包装成统一的 AgentClient 接口
@@ -57,7 +57,11 @@ interface DesktopAPI {
   listTasks(limit?: number): Promise<TaskRecord[]>;
   getTaskDetail(taskId: string): Promise<TaskDetail | null>;
   listPendingApprovals(): Promise<TaskApprovalRecord[]>;
-  decideApproval(approvalId: string, status: 'allowed' | 'denied'): Promise<TaskActionResult>;
+  decideApproval(
+    approvalId: string,
+    status: 'allowed' | 'denied',
+    answer?: string[],
+  ): Promise<TaskActionResult>;
   cancelTask(taskId: string): Promise<boolean>;
   resumeTask(taskId: string): Promise<TaskActionResult>;
   onEvent(callback: (event: AgentEvent) => void): () => void;

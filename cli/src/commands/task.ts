@@ -13,6 +13,7 @@
  */
 
 import type {
+  TaskApprovalRecord,
   TaskEventRecord,
   TaskOrchestrator,
   TaskProcessRecord,
@@ -56,6 +57,49 @@ const PROCESS_ICON: Record<string, string> = {
 function formatTime(ts?: number): string {
   if (!ts) return '-';
   return new Date(ts).toLocaleString('zh-CN', { hour12: false });
+}
+
+function printApprovals(records: TaskApprovalRecord[]): void {
+  if (records.length === 0) {
+    console.log('  没有审批记录。');
+    return;
+  }
+  for (const record of records) {
+    const icon = record.status === 'pending'
+      ? '⏳'
+      : record.status === 'allowed'
+        ? '✅'
+        : record.status === 'denied'
+          ? '🚫'
+          : '⌛';
+    const decided = record.decidedAt ? `，决策于 ${formatTime(record.decidedAt)}` : '';
+    const by = record.decidedBy ? `（${record.decidedBy}）` : '';
+    console.log(`  ${icon} ${pad(record.status, 10)} ${record.id.slice(0, 8)}  ${describeApprovalRow(record)}`);
+    console.log(`     attempt ${record.attempt}${record.callId ? `，callId ${record.callId}` : ''}${decided}${by}`);
+    if (record.expiresAt && record.status === 'pending') {
+      console.log(`     过期: ${formatTime(record.expiresAt)}`);
+    }
+    if (record.reason) console.log(`     原因: ${truncate(record.reason, 100)}`);
+  }
+}
+
+function describeApprovalRow(record: TaskApprovalRecord): string {
+  if (record.kind === 'question') {
+    return truncate(record.questionsJson ?? '(问题已丢失)', 60);
+  }
+  const args = record.argsJson ? safeJson(record.argsJson) : '';
+  return truncate(`${record.tool ?? 'tool'} ${args}`, 60);
+}
+
+function safeJson(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return Object.entries(parsed)
+      .map(([key, value]) => `${key}=${typeof value === 'string' ? value : JSON.stringify(value)}`)
+      .join(' ');
+  } catch {
+    return raw;
+  }
 }
 
 function relativeTime(ts?: number): string {
@@ -295,14 +339,15 @@ async function taskStatusCommand(args: string[], deps: TaskCommandDeps): Promise
     return;
   }
 
-  const [events, processes, verifications] = await Promise.all([
+  const [events, processes, verifications, approvals] = await Promise.all([
     deps.taskStore.listEvents(task.id),
     deps.taskStore.listProcesses(task.id),
     deps.taskStore.listVerifications(task.id),
+    deps.taskStore.listApprovals(task.id),
   ]);
 
   if (args.includes('--json')) {
-    console.log(JSON.stringify({ task, events, processes, verifications }, null, 2));
+    console.log(JSON.stringify({ task, events, processes, verifications, approvals }, null, 2));
     return;
   }
 
@@ -343,15 +388,20 @@ async function taskStatusCommand(args: string[], deps: TaskCommandDeps): Promise
   console.log(`\n── 后台进程（${processes.length}）──`);
   printProcesses(processes);
 
+  console.log(`\n── 审批（${approvals.length}）──`);
+  printApprovals(approvals);
+
   console.log(`\n── 事件（最近 ${Math.min(events.length, 12)}/${events.length}）──`);
   printEvents(events.slice(-12));
 
-  if (task.status === 'waiting_process' || task.status === 'blocked') {
+  if (task.status === 'waiting_process' || task.status === 'waiting_user' || task.status === 'blocked') {
     console.log();
     console.log(
       task.status === 'waiting_process'
         ? '提示: 等待中。进程退出后编排器会自动唤醒；也可以 `pnpm cli task resume <id>` 主动观察一次。'
-        : '提示: 阻塞的任务需要人工确认；确认可以安全重试后再手动处理，不要直接删库重跑。',
+        : task.status === 'waiting_user'
+          ? '提示: 等待审批。用 pnpm cli task approvals 查看待办，approve / reject 后自动唤醒。'
+          : '提示: 阻塞的任务需要人工确认；确认可以安全重试后再手动处理，不要直接删库重跑。',
     );
   }
   console.log();
@@ -423,8 +473,141 @@ async function taskCancelCommand(args: string[], deps: TaskCommandDeps): Promise
   }
 }
 
-function readFlag(args: string[], name: string): string | undefined {
-  const eq = args.find(arg => arg.startsWith(`--${name}=`));
+async function resolveApprovalId(
+  taskStore: TaskStore,
+  input: string,
+): Promise<TaskApprovalRecord | null> {
+  const direct = await taskStore.getApproval(input);
+  if (direct) return direct;
+  const all: TaskApprovalRecord[] = [];
+  for (const task of await taskStore.listTasks()) {
+    all.push(...await taskStore.listApprovals(task.id));
+  }
+  const matches = all.filter(record => record.id.startsWith(input));
+  if (matches.length === 1) return matches[0];
+  if (matches.length === 0) {
+    console.error(`❌ 找不到审批: ${input}`);
+    const pending = await taskStore.listPendingApprovals();
+    if (pending.length > 0) {
+      console.log('\n待决定的审批:');
+      for (const record of pending) {
+        console.log(`  ${record.id.slice(0, 8)}  ${record.tool ?? record.kind}  ${describeApprovalRow(record)}`);
+      }
+    }
+    return null;
+  }
+  console.error(`❌ 前缀 "${input}" 匹配到 ${matches.length} 个审批，请提供更长的 ID`);
+  return null;
+}
+
+async function taskApprovalsCommand(args: string[], deps: TaskCommandDeps): Promise<void> {
+  const json = args.includes('--json');
+  const all = args.includes('--all');
+  let records: TaskApprovalRecord[];
+  if (all) {
+    const collected: TaskApprovalRecord[] = [];
+    for (const task of await deps.taskStore.listTasks()) {
+      collected.push(...await deps.taskStore.listApprovals(task.id));
+    }
+    records = collected.sort((a, b) => b.createdAt - a.createdAt);
+  } else {
+    records = await deps.taskStore.listPendingApprovals();
+  }
+
+  if (json) {
+    console.log(JSON.stringify(records, null, 2));
+    return;
+  }
+
+  if (records.length === 0) {
+    console.log(all ? '没有任何审批记录。' : '没有待决定的审批。');
+    if (!all) console.log('用 --all 查看已决策的历史记录。');
+    return;
+  }
+
+  console.log(`\n${all ? '全部审批' : '待决定的审批'}（${records.length}）\n`);
+  console.log(`  ${row([
+    ['审批', 10],
+    ['任务', 10],
+    ['类型', 10],
+    ['状态', 10],
+    ['内容', 0],
+  ])}`);
+  console.log(`  ${'-'.repeat(96)}`);
+  for (const record of records) {
+    console.log(`  ${row([
+      [record.id.slice(0, 8), 10],
+      [record.taskId.slice(0, 8), 10],
+      [record.kind, 10],
+      [record.status, 10],
+      [describeApprovalRow(record), 0],
+    ])}`);
+    const decided = record.decidedBy ? `，决策人 ${record.decidedBy}` : '';
+    console.log(`  ${' '.repeat(10)}└─ 创建 ${formatTime(record.createdAt)}，过期 ${formatTime(record.expiresAt)}${decided}`);
+  }
+  console.log('\n批准: pnpm cli task approve <审批 ID>    拒绝: pnpm cli task reject <审批 ID>');
+  console.log();
+}
+
+async function decideApprovalCommand(
+  args: string[],
+  deps: TaskCommandDeps,
+  status: 'allowed' | 'denied',
+): Promise<void> {
+  const verb = status === 'allowed' ? '批准' : '拒绝';
+  const command = status === 'allowed' ? 'approve' : 'reject';
+  const id = args.find(arg => !arg.startsWith('--'));
+  if (!id) {
+    console.error('错误: 缺少审批 ID');
+    console.log(`用法: pnpm cli task ${command} <审批 ID>`);
+    process.exitCode = 1;
+    return;
+  }
+  const approval = await resolveApprovalId(deps.taskStore, id);
+  if (!approval) {
+    process.exitCode = 1;
+    return;
+  }
+
+  const decided = await deps.taskStore.decideApproval(approval.id, {
+    status,
+    decidedBy: 'cli',
+  });
+  if (!decided) {
+    const current = await deps.taskStore.getApproval(approval.id);
+    console.log(`未生效：审批当前状态 ${current?.status ?? '未知'}（可能已决策或已过期）。`);
+    return;
+  }
+  console.log(`${status === 'allowed' ? '✅ 已' : '🚫 已'}${verb}审批 ${approval.id.slice(0, 8)}（${approval.tool ?? approval.kind}）`);
+
+  const task = await deps.taskStore.getTask(approval.taskId);
+  if (!task) {
+    console.log('任务已不存在，审批决定已持久化。');
+    return;
+  }
+  if (task.status !== 'waiting_user') {
+    console.log(`任务当前状态 ${task.status}，无需唤醒（决定已持久化，恢复时会读到）。`);
+    return;
+  }
+  if (args.includes('--no-resume')) {
+    console.log(`未自动恢复：用 pnpm cli task resume ${task.id.slice(0, 8)} 继续。`);
+    return;
+  }
+
+  console.log(`\n▶️  唤醒任务 ${task.id.slice(0, 8)}…\n`);
+  const orchestrator = deps.createOrchestrator();
+  try {
+    const output = await orchestrator.resume(task.id);
+    const after = await deps.taskStore.getTask(task.id);
+    console.log(`\n最终状态: ${after?.status ?? '未知'}`);
+    if (after?.error) console.log(`错误: ${after.error}`);
+    if (output.trim()) console.log(`\n${output.trim()}`);
+  } finally {
+    orchestrator.shutdown();
+  }
+}
+
+function readFlag(args: string[], name: string): string | undefined {  const eq = args.find(arg => arg.startsWith(`--${name}=`));
   if (eq) return eq.slice(name.length + 3);
   const index = args.indexOf(`--${name}`);
   if (index >= 0 && args[index + 1] && !args[index + 1].startsWith('--')) {
@@ -441,24 +624,32 @@ export async function handleTaskCommand(args: string[], deps: TaskCommandDeps): 
 Plain Agent - 长任务管理
 
 用法:
-  task list   [--limit N] [--status <s,s>] [--session <id>] [--json]
-  task status <id> [--json]
-  task resume <id>
-  task cancel <id>
+  task list      [--limit N] [--status <s,s>] [--session <id>] [--json]
+  task status    <id> [--json]
+  task resume    <id>
+  task cancel    <id>
+  task approvals [--all] [--json]
+  task approve   <审批 ID> [--no-resume]
+  task reject    <审批 ID> [--no-resume]
 
 参数:
   <id>          任务 ID，支持唯一前缀（如 3f2a1b9c）
+  <审批 ID>     审批 ID，同样支持唯一前缀
   --status      按状态过滤，逗号分隔：queued,running,waiting_process,verifying,blocked,...
   --session     按会话 ID 过滤
   --limit       列表条数，默认 20
   --json        输出原始 JSON，方便脚本处理
+  --all         查看全部审批（默认只看待决定）
+  --no-resume   只记录决定，不立即唤醒任务
 
 说明:
   · CLI 每次提交都会产生持久任务；task list 只读，不需要 API Key。
-  · task resume 会真正调用模型，需要 API_KEY。
+  · task resume / approve / reject 会真正调用模型，需要 API_KEY
+    （加 --no-resume 只落库，不需要）。
   · 状态含义：
       running          正在执行（持有租约）
       waiting_process  等待后台进程结束（不持有租约，会自动唤醒）
+      waiting_user     等待审批或回答（不持有租约，决定后自动唤醒）
       verifying        验证检查执行中
       blocked          无法证明可安全恢复，需要人工确认
 ${deps.dbPath ? `\n任务库: ${deps.dbPath}\n` : ''}`);
@@ -477,6 +668,15 @@ ${deps.dbPath ? `\n任务库: ${deps.dbPath}\n` : ''}`);
       return;
     case 'cancel':
       await taskCancelCommand(args.slice(1), deps);
+      return;
+    case 'approvals':
+      await taskApprovalsCommand(args.slice(1), deps);
+      return;
+    case 'approve':
+      await decideApprovalCommand(args.slice(1), deps, 'allowed');
+      return;
+    case 'reject':
+      await decideApprovalCommand(args.slice(1), deps, 'denied');
       return;
     default:
       console.error(`错误: 未知子命令 "${subcommand}"`);

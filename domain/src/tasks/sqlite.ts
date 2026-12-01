@@ -16,6 +16,12 @@ import type {
   TaskProcessStatus,
 } from './processes';
 import { isOpenProcessStatus, processFingerprint } from './processes';
+import type {
+  ApprovalDecision,
+  TaskApprovalRecord,
+  TaskApprovalRequest,
+} from './approvals';
+import { approvalExpiresAt, newApprovalId } from './approvals';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 const CLAIMABLE_STATUSES = ['queued', 'running'] as const;
@@ -152,6 +158,31 @@ export class SQLiteTaskStore implements TaskStore {
         ON task_processes(task_id, attempt, call_id);
       CREATE INDEX IF NOT EXISTS idx_task_processes_open
         ON task_processes(status, last_observed_at);
+
+      CREATE TABLE IF NOT EXISTS task_approvals (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        tool TEXT,
+        args_json TEXT,
+        questions_json TEXT,
+        call_id TEXT,
+        status TEXT NOT NULL,
+        decided_by TEXT,
+        answer_json TEXT,
+        reason TEXT,
+        created_at INTEGER NOT NULL,
+        decided_at INTEGER,
+        expires_at INTEGER NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_approvals_pending
+        ON task_approvals(status, expires_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_task_approvals_call
+        ON task_approvals(task_id, attempt, call_id)
+        WHERE call_id IS NOT NULL;
     `);
     this.ensureColumn('delegation_json', 'TEXT');
     this.ensureColumn('depth', 'INTEGER');
@@ -934,6 +965,269 @@ export class SQLiteTaskStore implements TaskStore {
       ORDER BY started_at ASC
     `).all(taskId) as any[];
     return rows.map(row => this.processFromRow(row));
+  }
+
+  /** running -> waiting_user：释放租约，等用户对 pending 审批做决定。 */
+  async parkForUser(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason: string,
+  ): Promise<boolean> {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const changed = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'waiting_user',
+            lease_owner = NULL,
+            lease_until = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'running'
+          AND lease_owner = ?
+          AND attempt = ?
+          AND lease_until > ?
+      `).run(now, taskId, workerId, attempt, now) as any;
+      if (Number(changed?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.insertEvent(taskId, 'status-changed', {
+        from: 'running',
+        to: 'waiting_user',
+      }, now);
+      this.insertEvent(taskId, 'task-waiting-user', { attempt, reason }, now);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** waiting_user -> running：用户已决策，接管租约继续同一次 attempt。 */
+  async wakeFromUser(taskId: string, workerId: string): Promise<TaskRecord | null> {
+    const now = Date.now();
+    const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const task = await this.getTask(taskId);
+      if (!task || task.status !== 'waiting_user') {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      if (task.leaseUntil !== undefined && task.leaseUntil > now) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      const pending = this.db.prepare(`
+        SELECT COUNT(1) AS count FROM task_approvals
+        WHERE task_id = ? AND status = 'pending' AND expires_at > ?
+      `).get(taskId, now) as any;
+      if (Number(pending?.count ?? 0) > 0) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      const changed = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+        WHERE id = ? AND status = 'waiting_user'
+      `).run(workerId, leaseUntil, now, taskId) as any;
+      if (Number(changed?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      this.insertEvent(taskId, 'status-changed', {
+        from: 'waiting_user',
+        to: 'running',
+      }, now);
+      this.insertEvent(taskId, 'task-woken', {
+        attempt: task.attempt,
+        reason: 'approval-decided',
+      }, now);
+      this.db.exec('COMMIT');
+      return this.getTask(taskId);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async createApproval(request: TaskApprovalRequest): Promise<TaskApprovalRecord> {
+    const now = Date.now();
+    if (request.kind === 'permission' && request.callId) {
+      const existing = await this.findApprovalForCall(
+        request.taskId,
+        request.attempt,
+        request.callId,
+      );
+      if (existing) return existing;
+    }
+    const id = request.id ?? newApprovalId();
+    const expiresAt = request.expiresAt ?? approvalExpiresAt(now);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`
+        INSERT INTO task_approvals (
+          id, task_id, attempt, kind, tool, args_json, questions_json, call_id,
+          status, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      `).run(
+        id,
+        request.taskId,
+        request.attempt,
+        request.kind,
+        request.tool ?? null,
+        request.args === undefined ? null : encode(request.args),
+        request.questions === undefined ? null : encode(request.questions),
+        request.callId ?? null,
+        now,
+        expiresAt,
+      );
+      this.insertEvent(request.taskId, 'approval-required', {
+        approvalId: id,
+        attempt: request.attempt,
+        kind: request.kind,
+        tool: request.tool ?? null,
+        callId: request.callId ?? null,
+        expiresAt,
+      }, now);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    const record = await this.getApproval(id);
+    if (!record) throw new Error(`Approval not persisted: ${id}`);
+    return record;
+  }
+
+  async getApproval(approvalId: string): Promise<TaskApprovalRecord | null> {
+    const row = this.db.prepare(`
+      SELECT * FROM task_approvals WHERE id = ?
+    `).get(approvalId) as any;
+    return row ? this.approvalFromRow(row) : null;
+  }
+
+  async listApprovals(taskId: string): Promise<TaskApprovalRecord[]> {
+    const rows = this.db.prepare(`
+      SELECT * FROM task_approvals WHERE task_id = ? ORDER BY created_at ASC
+    `).all(taskId) as any[];
+    return rows.map(row => this.approvalFromRow(row));
+  }
+
+  async listPendingApprovals(taskId?: string): Promise<TaskApprovalRecord[]> {
+    const now = Date.now();
+    const rows = taskId
+      ? this.db.prepare(`
+          SELECT * FROM task_approvals
+          WHERE task_id = ? AND status = 'pending' AND expires_at > ?
+          ORDER BY created_at ASC
+        `).all(taskId, now) as any[]
+      : this.db.prepare(`
+          SELECT * FROM task_approvals
+          WHERE status = 'pending' AND expires_at > ?
+          ORDER BY created_at ASC
+        `).all(now) as any[];
+    return rows.map(row => this.approvalFromRow(row));
+  }
+
+  async decideApproval(approvalId: string, decision: ApprovalDecision): Promise<boolean> {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(`
+        SELECT * FROM task_approvals WHERE id = ?
+      `).get(approvalId) as any;
+      if (!row || row.status !== 'pending' || row.expires_at <= now) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      const changed = this.db.prepare(`
+        UPDATE task_approvals
+        SET status = ?, decided_by = ?, answer_json = ?, reason = ?, decided_at = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(
+        decision.status,
+        decision.decidedBy ?? null,
+        decision.answer === undefined ? null : encode(decision.answer),
+        decision.reason ?? null,
+        now,
+        approvalId,
+      ) as any;
+      if (Number(changed?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.insertEvent(row.task_id, 'approval-decided', {
+        approvalId,
+        status: decision.status,
+        decidedBy: decision.decidedBy ?? null,
+        attempt: row.attempt,
+      }, now);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async expireApprovals(now = Date.now()): Promise<number> {
+    const rows = this.db.prepare(`
+      SELECT id, task_id FROM task_approvals
+      WHERE status = 'pending' AND expires_at <= ?
+    `).all(now) as any[];
+    if (rows.length === 0) return 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of rows) {
+        this.db.prepare(`
+          UPDATE task_approvals SET status = 'expired', decided_at = ?
+          WHERE id = ? AND status = 'pending'
+        `).run(now, row.id);
+        this.insertEvent(row.task_id, 'approval-expired', { approvalId: row.id }, now);
+      }
+      this.db.exec('COMMIT');
+      return rows.length;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async findApprovalForCall(
+    taskId: string,
+    attempt: number,
+    callId: string,
+  ): Promise<TaskApprovalRecord | null> {
+    const row = this.db.prepare(`
+      SELECT * FROM task_approvals
+      WHERE task_id = ? AND attempt = ? AND call_id = ?
+      ORDER BY created_at DESC LIMIT 1
+    `).get(taskId, attempt, callId) as any;
+    return row ? this.approvalFromRow(row) : null;
+  }
+
+  private approvalFromRow(row: any): TaskApprovalRecord {
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      attempt: row.attempt,
+      kind: row.kind,
+      tool: row.tool ?? undefined,
+      argsJson: row.args_json ?? undefined,
+      questionsJson: row.questions_json ?? undefined,
+      callId: row.call_id ?? undefined,
+      status: row.status,
+      decidedBy: row.decided_by ?? undefined,
+      answerJson: row.answer_json ?? undefined,
+      reason: row.reason ?? undefined,
+      createdAt: row.created_at,
+      decidedAt: row.decided_at ?? undefined,
+      expiresAt: row.expires_at,
+    };
   }
 
   private processFromRow(row: any): TaskProcessRecord {

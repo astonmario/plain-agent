@@ -23,6 +23,7 @@ import { HistoryManager } from './history-manager';
 import { createHistoryLookupTool, createHistorySearchTool } from './tools/history-lookup';
 import { JobRegistry } from './tools/jobs';
 import { DurableProcessTracker } from './tasks/process-tracker';
+import { ApprovalRequiredError, isApprovalRequiredError } from './tasks/approvals';
 import { DEFAULT_SYSTEM_PROMPT } from './prompt';
 import { renderPreferencesPrompt } from './session-preferences';
 import { discoverSkills, skillsCatalogPrompt } from './skills';
@@ -476,8 +477,8 @@ export class PlainAgent extends EventEmitter {
       taskId: id,
       emitEvent: (event: AgentEvent) => this.emitEvent(event), // 事件发射器
       storage: this.storage || undefined,
-      permissionCheck: async (tool, args) => {
-        return await this.checkPermission(tool, args); // 权限检查回调
+      permissionCheck: async (tool, args, callId) => {
+        return await this.checkPermission(tool, args, { taskId: id, callId }); // 权限检查回调
       },
       jobs: this.jobs, // bash 后台任务注册表
       processTracker: this.getProcessTracker(), // P3-B：后台进程生命周期落库
@@ -846,7 +847,8 @@ export class PlainAgent extends EventEmitter {
       taskId: context.taskId,
       emitEvent: (event: AgentEvent) => this.emitEvent(event),
       storage: this.storage || undefined,
-      permissionCheck: async (tool, args) => this.checkPermission(tool, args),
+      permissionCheck: async (tool, args, callId) =>
+        this.checkPermission(tool, args, { taskId: context.taskId, callId }),
       jobs: this.jobs,
       processTracker: this.getProcessTracker(),
       skills,
@@ -1006,6 +1008,23 @@ export class PlainAgent extends EventEmitter {
       }
       return { status: 'failed', reason: result.result };
     } catch (error) {
+      // P3-C：工具在等用户审批，这不是失败，也不是可自动重试的错误。
+      // after_llm checkpoint 已经落库（含 pendingToolCalls），恢复时复用同一个 callId。
+      if (isApprovalRequiredError(error)) {
+        await taskStore?.appendEvent(context.taskId, 'turn-waiting-user', {
+          approvalId: error.approvalId,
+          tool: error.tool,
+          callId: error.callId ?? null,
+          attempt: task?.attempt ?? 0,
+          checkpointId: context.checkpointId,
+        });
+        return {
+          status: 'waiting_user',
+          approvalId: error.approvalId,
+          reason: `approval-required: ${error.tool}`,
+          checkpointId: context.checkpointId,
+        };
+      }
       const serialized = this.serializeError(error);
       await taskStore?.appendEvent(context.taskId, 'turn-failed', serialized);
       return { status: 'failed', error: serialized };
@@ -1239,7 +1258,8 @@ export class PlainAgent extends EventEmitter {
    *    - 非危险工具：直接允许
    *    - 危险工具：进行简单检测（如 bash 命令中的危险关键词）
    * 3. ask: 询问模式
-   *    - 危险工具需要外部确认（当前实现返回 false，TODO: 实现确认机制）
+   *    - 危险工具需要用户确认：审批落库后抛出 ApprovalRequiredError，
+   *      任务转入 waiting_user；用户决定后从 checkpoint 复用同一个 tool call 继续
    *
    * 会话缓存：
    * - 已授权的工具调用会被缓存（工具名 + 参数的组合）
@@ -1249,13 +1269,12 @@ export class PlainAgent extends EventEmitter {
    * 危险工具判断：
    * - 通过 tool.meta.dangerous 标记
    * - bash 工具额外检查命令中的危险关键词
-   *
-   * TODO:
-   * - 实现更完善的权限确认机制（通过事件或回调）
-   * - 支持更细粒度的权限规则配置
-   * - 支持持久化的权限策略
    */
-  private async checkPermission(tool: any, args: any): Promise<boolean> {
+  private async checkPermission(
+    tool: any,
+    args: any,
+    options: { taskId?: string; callId?: string } = {},
+  ): Promise<boolean> {
     const mode = this.permissionContext.mode;
 
     // trust 模式：全部允许
@@ -1274,12 +1293,9 @@ export class PlainAgent extends EventEmitter {
       return true;
     }
 
-    // ask 模式：需要询问用户（通过事件通知）
+    // ask 模式：持久化审批（有 TaskStore 时）或直接拒绝（交互式会话）
     if (mode === 'ask') {
-      // 发射权限请求事件，外部适配器负责处理
-      // 这里先返回 false，实际应该等待外部确认
-      // TODO: 实现更完善的权限确认机制
-      return false;
+      return this.requireApproval(tool, args, options, cacheKey);
     }
 
     // standard 模式：危险命令需要确认
@@ -1295,6 +1311,64 @@ export class PlainAgent extends EventEmitter {
     }
 
     return true;
+  }
+
+  /**
+   * P3-C：ask 模式下的持久化审批。
+   *
+   * - 没有持久任务 / 没有 callId：保持旧行为（直接拒绝），不动交互式路径；
+   * - 已有 allowed 审批：允许并写回会话缓存；
+   * - 已有 pending 审批：再次抛出同一个 approvalId（不重复建记录）；
+   * - denied / expired / cancelled：拒绝；
+   * - 没有审批：落库后抛出 ApprovalRequiredError，由编排器把任务转到 waiting_user。
+   */
+  private async requireApproval(
+    tool: any,
+    args: any,
+    options: { taskId?: string; callId?: string },
+    cacheKey: string,
+  ): Promise<boolean> {
+    const store = this.getTaskStore();
+    if (!store || !options.taskId || !options.callId) {
+      return false;
+    }
+    const task = await store.getTask(options.taskId);
+    if (!task) return false;
+    if (task.status !== 'running' && task.status !== 'verifying') {
+      // 任务已经不在执行态：不要在这里造审批。
+      return false;
+    }
+
+    const existing = await store.findApprovalForCall(
+      task.id,
+      task.attempt,
+      options.callId,
+    );
+    if (existing) {
+      if (existing.status === 'allowed') {
+        this.permissionContext.sessionCache.add(cacheKey);
+        return true;
+      }
+      if (existing.status === 'pending') {
+        throw new ApprovalRequiredError(existing.id, tool.name, options.callId);
+      }
+      return false;
+    }
+
+    const approval = await store.createApproval({
+      taskId: task.id,
+      attempt: task.attempt,
+      kind: 'permission',
+      tool: tool.name,
+      args,
+      callId: options.callId,
+    });
+    this.emitEvent({
+      type: 'thinking',
+      content: `工具 ${tool.name} 需要授权（approval ${approval.id.slice(0, 8)}），任务转入 waiting_user`,
+      timestamp: Date.now(),
+    });
+    throw new ApprovalRequiredError(approval.id, tool.name, options.callId);
   }
 
   /**

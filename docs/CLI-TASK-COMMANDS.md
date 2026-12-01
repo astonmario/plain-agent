@@ -14,11 +14,15 @@ pnpm cli task list   [--limit N] [--status <s,s>] [--session <id>] [--json]
 pnpm cli task status <id> [--json]
 pnpm cli task resume <id>
 pnpm cli task cancel <id>
+pnpm cli task approvals [--all] [--json]
+pnpm cli task approve <审批 ID> [--no-resume]
+pnpm cli task reject  <审批 ID> [--no-resume]
 pnpm cli task help
 ```
 
-- `<id>` 支持唯一前缀（列表里显示的 8 位）。
-- `list` / `status` / `help` **不需要 API Key**；`resume` 会真正调用模型，需要 `API_KEY`。
+- `<id>` / `<审批 ID>` 支持唯一前缀（列表里显示的 8 位）。
+- `list` / `status` / `approvals` / `help` **不需要 API Key**；
+  `resume`、`approve`、`reject` 会继续跑模型，需要 `API_KEY`（加 `--no-resume` 只落库，不需要）。
 - 任务库按启动时的 `cwd` 分：`pnpm cli` 从仓库根启动时实际 cwd 是 `cli/`，
   所以库文件是 `~/.plain-agent/projects/D--project-plain-agent-cli.db`。
   `task list` 末尾会打印当前库路径。
@@ -60,6 +64,24 @@ pnpm cli task help
   `process-state-unknown: <callId>:exited-without-terminal-record`），确认副作用命令没有真正执行过，
   再决定是否重试。
 - 对 `verifying` 任务 resume 会接管验证、跳过已 passed 的检查，不会重跑 Agent turn。
+- 对 `waiting_user` 任务：`resume` 只在没有 pending 审批时才唤醒；正常路径是 `approve` / `reject`。
+
+## 审批（P3-C）
+
+`permissionMode='ask'` 时，危险工具会先落库一条审批，任务转 `waiting_user`：
+
+```powershell
+pnpm cli task approvals                 # 待决定的审批
+pnpm cli task approvals --all           # 含历史决策
+pnpm cli task approve 3f2a1b9c          # 批准并立刻唤醒任务继续
+pnpm cli task reject  3f2a1b9c          # 拒绝（模型会收到「权限拒绝」并继续推理）
+pnpm cli task approve 3f2a1b9c --no-resume   # 只记录决定，稍后手动 resume
+```
+
+- 审批绑定 `(taskId, attempt, callId)`：新 attempt 不会消费旧审批；
+- 同一审批只能决策一次；
+- 24 小时未决定会过期（`approval-expired` 事件），过期后 `approve` 提示「未生效」；
+- 恢复时复用**同一个** tool call（不重新生成 callId），所以批准后执行的就是当初那个命令。
 
 ## 测试
 

@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "@plain-agent/domain",
   "version": "0.1.0",
   "description": "Agent 核心：框架无关的 agent loop、工具、存储与历史压缩管理",
@@ -34,6 +34,7 @@
     "test:verification": "tsx test/test-task-verification.ts && tsx test/test-task-verification-crash.ts",
     "test:verification:crash": "tsx test/test-task-verification-crash.ts",
     "test:process": "tsx test/test-task-process-recovery.ts",
+    "test:approval": "tsx test/test-task-approval.ts",
     "test:prefs": "tsx test/test-session-preferences.ts",
     "test:usage": "tsx test/test-usage.ts",
     "test:subagent": "tsx test/test-subagent-runtime.ts",

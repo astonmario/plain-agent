@@ -1,4 +1,4 @@
-﻿/**
+/**
  * CLI task 子命令回归：只读命令的输出、ID 前缀解析、cancel 行为。
  * 用 MemoryStorage，不依赖 API Key / 真实任务库。
  */
@@ -117,7 +117,32 @@ async function seed(store: TaskStore, sessionId: string): Promise<Record<string,
     leaseUntil: now + 60_000, startedAt: now, updatedAt: now,
   });
 
-  return { done: done.id, waiting: waiting.id, blocked: blocked.id, running: running.id };
+  const waitingUser = make('wait user approval');
+  await store.createTask({
+    id: waitingUser.id, rootId: waitingUser.id, sessionId, prompt: waitingUser.prompt,
+    status: 'queued', attempt: 0, maxAttempts: 2, createdAt: now, updatedAt: now,
+  });
+  await store.updateTask(waitingUser.id, { status: 'running', attempt: 1, startedAt: now });
+  const approval = await store.createApproval({
+    taskId: waitingUser.id,
+    attempt: 1,
+    kind: 'permission',
+    tool: 'bash',
+    args: { command: 'rm -rf /tmp/build' },
+    callId: 'call_approval',
+  });
+  await store.updateTask(waitingUser.id, {
+    status: 'waiting_user', leaseOwner: undefined, leaseUntil: undefined, updatedAt: now,
+  });
+
+  return {
+    done: done.id,
+    waiting: waiting.id,
+    blocked: blocked.id,
+    running: running.id,
+    waitingUser: waitingUser.id,
+    approval: approval.id,
+  };
 }
 
 async function main(): Promise<void> {
@@ -136,7 +161,7 @@ async function main(): Promise<void> {
 
   console.log('\n[task list]');
   const list = await withCapture(() => handleTaskCommand(['list'], deps));
-  assert(list.includes('共 4 个任务'), '列出 4 个任务');
+  assert(list.includes('共 5 个任务'), '列出 5 个任务');
   assert(list.includes(ids.done.slice(0, 8)), '包含 completed 任务');
   assert(list.includes('waiting_process'), '展示 waiting_process');
   assert(list.includes('1 运行'), '展示运行中的进程数');
@@ -146,12 +171,13 @@ async function main(): Promise<void> {
   console.log('\n[task list --status]');
   const filtered = await withCapture(() => handleTaskCommand(['list', '--status', 'blocked'], deps));
   assert(filtered.includes('共 1 个任务'), '状态过滤生效');
+  assert(list.includes('waiting_user'), '展示 waiting_user');
   assert(!filtered.includes(ids.done.slice(0, 8)), '过滤掉了其他状态');
 
   console.log('\n[task list --json]');
   const jsonOutput = await withCapture(() => handleTaskCommand(['list', '--json'], deps));
   const parsed = JSON.parse(jsonOutput) as Array<{ status: string }>;
-  assert(Array.isArray(parsed) && parsed.length === 4, 'JSON 输出可解析且条数正确');
+  assert(Array.isArray(parsed) && parsed.length === 5, 'JSON 输出可解析且条数正确');
 
   console.log('\n[task status 前缀解析]');
   const detail = await withCapture(() => handleTaskCommand(['status', ids.waiting.slice(0, 6)], deps));
@@ -185,8 +211,43 @@ async function main(): Promise<void> {
   assert(process.exitCode === 1, '未知子命令设置非零退出码');
   process.exitCode = previousExit;
 
+  console.log('\n[task approvals]');
+  const approvals = await withCapture(() => handleTaskCommand(['approvals'], deps));
+  assert(approvals.includes('待决定的审批'), '列出待决定审批');
+  assert(approvals.includes(ids.approval.slice(0, 8)), '包含审批 ID');
+  assert(approvals.includes('bash'), '展示工具名');
+  assert(approvals.includes('rm -rf /tmp/build'), '展示参数预览');
+
+  console.log('\n[task approve --no-resume]');
+  const approved = await withCapture(() =>
+    handleTaskCommand(['approve', ids.approval.slice(0, 6), '--no-resume'], deps));
+  assert(approved.includes('已批准审批'), '批准成功');
+  assert(approved.includes('未自动恢复'), '--no-resume 不唤醒');
+  const approvalAfter = await store.getApproval(ids.approval);
+  assert(approvalAfter?.status === 'allowed', `审批状态 allowed，实际 ${approvalAfter?.status}`);
+  assert(approvalAfter?.decidedBy === 'cli', '记录决策人为 cli');
+
+  console.log('\n[task approve 重复决策]');
+  const again = await withCapture(() => handleTaskCommand(['approve', ids.approval.slice(0, 8)], deps));
+  assert(again.includes('未生效'), '重复决策被拒绝');
+
+  console.log('\n[task approvals 已清空 pending]');
+  const pendingAfter = await withCapture(() => handleTaskCommand(['approvals'], deps));
+  assert(!pendingAfter.includes(ids.approval.slice(0, 8)), '已决策的审批不在待办里');
+
+  console.log('\n[task approvals --all]');
+  const allApprovals = await withCapture(() => handleTaskCommand(['approvals', '--all'], deps));
+  assert(allApprovals.includes(ids.approval.slice(0, 8)), '--all 能看到历史审批');
+  assert(allApprovals.includes('allowed'), '--all 展示决策后的状态');
+
+  console.log('\n[task reject]');
+  const rejected = await withCapture(() =>
+    handleTaskCommand(['reject', '99999999'], deps));
+  assert(rejected.includes('找不到审批'), '未知审批 ID 给出提示');
+
   console.log(`\n结果：${passed} 通过，${failed} 失败`);
-  if (failed > 0) process.exitCode = 1;
+  // 上面的「找不到」用例会设置非零退出码，这里按最终结果覆盖
+  process.exitCode = failed > 0 ? 1 : 0;
 }
 
 void main();

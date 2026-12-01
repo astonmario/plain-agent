@@ -21,6 +21,10 @@ import type { TaskProcessRecord } from './processes';
 const WAITING_PROCESS_TEXT =
   '任务已转入 waiting_process：后台进程仍在运行，完成后会自动唤醒并继续。';
 
+/** waiting_user 期间返回给调用方的占位文本（不是任务结果）。 */
+const WAITING_USER_TEXT =
+  '任务已转入 waiting_user：等待用户审批或回答，决定后会自动唤醒并继续。';
+
 export interface TaskOrchestratorConfig {
   taskStore: TaskStore;
   sessionStorage?: SessionStorage;
@@ -179,6 +183,24 @@ export class TaskOrchestrator extends EventEmitter {
       return latest ? this.resultText(latest) : '';
     }
 
+    if (task.status === 'waiting_user') {
+      // 还有没决定的审批：保持等待，不消耗 attempt。
+      const pending = await this.config.taskStore.listPendingApprovals(taskId);
+      if (pending.length > 0) return '';
+      const woken = await this.config.taskStore.wakeFromUser(taskId, this.workerId);
+      if (!woken) {
+        const latest = await this.config.taskStore.getTask(taskId);
+        return latest ? this.resultText(latest) : '';
+      }
+      const execution = this.execute(taskId, undefined, true, woken.attempt);
+      this.active.set(taskId, execution);
+      const clearActive = () => {
+        if (this.active.get(taskId) === execution) this.active.delete(taskId);
+      };
+      void execution.then(clearActive, clearActive);
+      return execution;
+    }
+
     const current = this.active.get(taskId);
     if (current) return current;
 
@@ -199,12 +221,14 @@ export class TaskOrchestrator extends EventEmitter {
       this.recoveryTimer = undefined;
     }
     const expired = await this.config.taskStore.recoverExpiredTasks();
+    await this.config.taskStore.expireApprovals();
     const allTasks = await this.config.taskStore.listTasks();
     const roots = allTasks.filter(task =>
       task.parentId === undefined &&
       (task.status === 'queued' ||
         task.status === 'waiting_child' ||
         task.status === 'waiting_process' ||
+        task.status === 'waiting_user' ||
         task.status === 'verifying'),
     );
     const recoverable = new Set(
@@ -221,6 +245,17 @@ export class TaskOrchestrator extends EventEmitter {
           // 绝不重新 claim（否则会重复执行副作用命令）。
           const outcome = await this.observeTaskProcessWait(task.id);
           return outcome === 'blocked' ? 'blocked' as const : 'started' as const;
+        }
+        if (task.status === 'waiting_user') {
+          // P3-C：还有 pending 审批就保持等待；都决定了才唤醒。
+          const pending = await this.config.taskStore.listPendingApprovals(task.id);
+          if (pending.length > 0) return 'deferred' as const;
+          await this.appendTaskEvent(task.id, 'task-recovery-started', {
+            rootId: task.rootId,
+            workerId: this.workerId,
+            phase: 'waiting_user',
+          });
+          return this.resume(task.id);
         }
         if (task.status === 'verifying') {
           // A live lease means another worker is still verifying; the scheduled
@@ -627,6 +662,7 @@ export class TaskOrchestrator extends EventEmitter {
             status: string;
             output?: string;
             checkpointId?: string;
+            approvalId?: string;
             reason?: string;
             error?: { message: string };
           }>;
@@ -637,6 +673,7 @@ export class TaskOrchestrator extends EventEmitter {
             status: string;
             output?: string;
             checkpointId?: string;
+            approvalId?: string;
             reason?: string;
             error?: { message: string };
           }>;
@@ -666,6 +703,25 @@ export class TaskOrchestrator extends EventEmitter {
             turn = await durableAgent.resume(claimed.id, turn.checkpointId);
           }
 
+          if (turn.status === 'waiting_user') {
+            // P3-C：审批已落库，任务让出 lease 等待用户决定；
+            // after_llm checkpoint 保留，恢复时复用同一个 tool call。
+            const reason = turn.reason ?? 'approval-required';
+            const parked = await this.config.taskStore.parkForUser(
+              taskId,
+              this.workerId,
+              claimed.attempt,
+              reason,
+            );
+            if (!parked) throw leaseLostError(taskId, claimed.attempt);
+            await this.appendTaskEvent(taskId, 'task-waiting-user', {
+              reason,
+              approvalId: turn.approvalId,
+              attempt: claimed.attempt,
+            });
+            this.emit('task-waiting-user', { taskId, approvalId: turn.approvalId });
+            return WAITING_USER_TEXT;
+          }
           if (turn.status === 'blocked') {
             const reason = turn.reason ?? 'Task blocked during recovery';
             const blocked = await this.config.taskStore.blockAttempt(

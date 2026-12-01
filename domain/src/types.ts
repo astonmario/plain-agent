@@ -126,7 +126,7 @@ export interface ToolContext {
   toolCallId?: string;
   emitEvent: (event: AgentEvent) => void;
   storage?: SessionStorage;
-  permissionCheck?: (tool: Tool, args: any) => Promise<boolean>;
+  permissionCheck?: (tool: Tool, args: any, callId?: string) => Promise<boolean>;
   /** bash 后台任务注册表（JobRegistry）；undefined = 后台任务不可用 */
   jobs?: any;
   /**

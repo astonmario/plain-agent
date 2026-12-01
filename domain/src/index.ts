@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Agent Core 统一导出
  */
 
@@ -89,6 +89,9 @@ export {
   resumeVerificationFlow,
   DurableProcessTracker,
   observeTaskProcesses,
+  ApprovalRequiredError,
+  isApprovalRequiredError,
+  describeApproval,
 } from './tasks';
 
 export type {
@@ -164,4 +167,9 @@ export type {
   TaskProcessStatus,
   TaskProcessObservation,
   ProcessWakeResult,
+  TaskApprovalRecord,
+  TaskApprovalRequest,
+  ApprovalStatus,
+  ApprovalKind,
+  ApprovalDecision,
 } from './tasks';

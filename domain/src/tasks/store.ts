@@ -1,6 +1,11 @@
 import type { TaskEventRecord, TaskRecord, TaskStatus } from './types';
 import type { TaskCheckpoint } from './checkpoints';
 import type {
+  ApprovalDecision,
+  TaskApprovalRecord,
+  TaskApprovalRequest,
+} from './approvals';
+import type {
   SettleProcessInput,
   TaskProcessIntent,
   TaskProcessRecord,
@@ -76,6 +81,16 @@ export interface TaskStore {
    * 标记为 consumed，保证结果只回注一次。
    */
   wakeProcessWait(taskId: string, workerId: string): Promise<ProcessWakeResult | null>;
+  /**
+   * running -> waiting_user：释放租约，保留 attempt 与 checkpoint，
+   * 等用户对 pending approval 做出决定。
+   */
+  parkForUser(taskId: string, workerId: string, attempt: number, reason: string): Promise<boolean>;
+  /**
+   * waiting_user -> running：用户已决策，接管租约继续同一次 attempt。
+   * 还有 pending 审批时返回 null。
+   */
+  wakeFromUser(taskId: string, workerId: string): Promise<TaskRecord | null>;
   recoverExpiredTasks(now?: number): Promise<number>;
   /**
    * Tasks that can be resumed without an external wakeup.
@@ -174,5 +189,24 @@ export interface TaskStore {
   listOpenProcesses(taskId?: string): Promise<TaskProcessRecord[]>;
   /** settle 但还没回注给模型的进程记录。 */
   listUnconsumedProcesses(taskId: string): Promise<TaskProcessRecord[]>;
+
+  // ---- P3-C：审批与人工问题 ----
+
+  /** 创建审批；同 (taskId, attempt, callId) 且 kind='permission' 时幂等。 */
+  createApproval(request: TaskApprovalRequest): Promise<TaskApprovalRecord>;
+  getApproval(approvalId: string): Promise<TaskApprovalRecord | null>;
+  listApprovals(taskId: string): Promise<TaskApprovalRecord[]>;
+  /** pending 且未过期，可按 taskId 过滤（UI 重启后靠它显示待办）。 */
+  listPendingApprovals(taskId?: string): Promise<TaskApprovalRecord[]>;
+  /** 只允许 pending -> 决策；重复决策或已过期返回 false。 */
+  decideApproval(approvalId: string, decision: ApprovalDecision): Promise<boolean>;
+  /** 把过期未决策的审批标为 expired，返回条数。 */
+  expireApprovals(now?: number): Promise<number>;
+  /** 恢复时按 taskId + attempt + callId 找已有审批，避免重新生成 tool call。 */
+  findApprovalForCall(
+    taskId: string,
+    attempt: number,
+    callId: string,
+  ): Promise<TaskApprovalRecord | null>;
 }
 

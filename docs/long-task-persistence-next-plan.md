@@ -688,13 +688,77 @@ pnpm --filter @plain-agent/domain test:subagent  passed（33）
 
 ### 12.5 仍未实现
 
-- P3-C：审批与 `ask_question` 的 `waiting_user` 持久化；
+- P3-C：审批与 `ask_question` 的 `waiting_user` 持久化 → 权限路径已落地，见 §13；
 - P3-D：统一事件唤醒器（把当前轮询换成事件驱动，并覆盖 `child_completed` / `approval_*`）；
 - P3-E：Desktop 任务 UI、Server 任务 API。CLI 侧已落地
-  `task list/status/resume/cancel`，见 `docs/CLI-TASK-COMMANDS.md`；
+  `task list/status/resume/cancel/approvals/approve/reject`，见 `docs/CLI-TASK-COMMANDS.md`；
 - P3-F：Cron / Heartbeat。
 
 `TaskOrchestrator.observeWaitingProcesses()` 是公开方法，Server/Desktop 后续接任务 API 时可以直接复用，
 不需要再复制一套等待判定。
 
 另外，`waiting_process` 目前只由「编排器 turn 结束」触发；如果模型在同一次 turn 里持续等待后台进程而不是结束 turn，仍会走原有的 `job_output` 轮询语义，这一层留给 P3-D 统一。
+
+---
+
+## 13. P3-C 实施状态（2026-12-01，权限路径）
+
+`asks` 模式下的危险工具审批已可跨重启恢复，`waiting_user` 不再是空状态。
+
+### 13.1 已落地
+
+| 能力 | 位置 |
+|---|---|
+| 审批模型、`ApprovalRequiredError`、TTL（默认 24h） | `domain/src/tasks/approvals.ts` |
+| `task_approvals` 表 + `(task_id, attempt, call_id)` 部分唯一索引 | `domain/src/tasks/sqlite.ts` |
+| Store 契约：`createApproval` / `decideApproval` / `listPendingApprovals` / `findApprovalForCall` / `expireApprovals` / `parkForUser` / `wakeFromUser` | `domain/src/tasks/store.ts` |
+| Memory 等价实现 | `domain/src/tasks/memory.ts` |
+| `permissionCheck` 带 callId，ask 模式下落库并抛 `ApprovalRequiredError` | `domain/src/agent.ts` |
+| `AgentTurnResult.status = 'waiting_user'`（类型原本已预留） | `domain/src/agent.ts` |
+| 编排器：turn 返回 waiting_user -> `parkForUser`；`resume()` 检查 pending；`recover()` 唤醒已决策任务、`expireApprovals()` | `domain/src/tasks/orchestrator.ts` |
+| CLI：`task approvals` / `task approve` / `task reject` | `cli/src/commands/task.ts` |
+| 测试：`test:approval`（Memory + SQLite）、`test:task`（CLI） | `domain/test/test-task-approval.ts`、`cli/test/task-command.ts` |
+
+### 13.2 流程
+
+```text
+tool needs approval (permissionMode='ask' + dangerous + 有 TaskStore)
+  -> createApproval(taskId, attempt, callId)   [pending 落库]
+  -> throw ApprovalRequiredError
+  -> agent 捕获 -> turn.status = 'waiting_user'（after_llm checkpoint 保留 pendingToolCalls）
+  -> orchestrator.parkForUser: running -> waiting_user（释放 lease，attempt 不变）
+  -> 用户: pnpm cli task approve <id>
+  -> decideApproval: pending -> allowed（只能决策一次）
+  -> orchestrator.resume: wakeFromUser（接管 lease）-> execute(adopted attempt)
+  -> agent.resume 从 checkpoint 重放 pendingToolCalls（同一个 callId）
+  -> permissionCheck 命中 allowed -> 工具真正执行
+```
+
+### 13.3 决策语义
+
+- 审批绑定 `(taskId, attempt, callId)`：**新 attempt 查不到旧审批**，stale answer 不会放行新执行；
+- `allowed` 才会放行；`denied` / `expired` / `cancelled` 一律按拒绝处理，工具拿到「[权限拒绝]」继续推理；
+- 同一审批只能决策一次，二次决策返回 false（CLI 会提示「未生效」）；
+- 过期由 `expireApprovals()` 统一标记，`listPendingApprovals()` 只返回未过期的；
+- 没有持久任务（交互式 `submit()`）时保持原行为：ask 模式直接返回 false，不写库。
+
+### 13.4 与计划的偏差
+
+1. **只接入了 permission 路径**：`ask_question`（question 类）仍是进程内 `registerInteraction`，进程重启会丢。
+   表结构、`kind='question'`、`questionsJson`/`answerJson` 已经预留，接线在下一批（需要 loop 层把「工具在等回答」也变成可 park 的边界）。
+2. **没有自动唤醒器**：decide 之后由调用方（CLI approve、或重启时 `recover()`）触发 `resume()`。
+   这与 P3-B 的 5s 轮询同属「P3-D 统一唤醒器」要收掉的部分。
+3. **CLI 是当前唯一审批入口**：Desktop 侧还没有审批 UI，所以桌面端 `permissionMode='ask'` 的任务会停在 `waiting_user`，
+   需要用 CLI 或后续的任务面板处理。
+
+### 13.5 验收
+
+```text
+pnpm -r typecheck                                  passed
+pnpm --filter @plain-agent/domain test:approval     passed（memory + sqlite）
+pnpm --filter @plain-agent/cli test:task            37/37
+pnpm --filter @plain-agent/domain test:process      passed
+pnpm --filter @plain-agent/domain test:tasks        passed
+pnpm --filter @plain-agent/domain test:loop         passed
+pnpm --filter @plain-agent/domain test:subagent     passed（33）
+```

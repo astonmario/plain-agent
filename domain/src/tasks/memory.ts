@@ -16,6 +16,12 @@ import type {
   TaskProcessStatus,
 } from './processes';
 import { isOpenProcessStatus, processFingerprint } from './processes';
+import type {
+  ApprovalDecision,
+  TaskApprovalRecord,
+  TaskApprovalRequest,
+} from './approvals';
+import { approvalExpiresAt, isPendingApproval, newApprovalId } from './approvals';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 
@@ -40,6 +46,7 @@ export class MemoryTaskStore implements TaskStore {
   private checkpoints = new Map<string, TaskCheckpoint>();
   private verifications = new Map<string, TaskVerificationRecord>();
   private processes = new Map<string, TaskProcessRecord>();
+  private approvals = new Map<string, TaskApprovalRecord>();
   private nextSeq = 1;
 
   async createTask(task: TaskRecord): Promise<void> {
@@ -912,6 +919,162 @@ export class MemoryTaskStore implements TaskStore {
       .map(clone);
   }
 
+  async parkForUser(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason: string,
+  ): Promise<boolean> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'running') return false;
+    if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
+    task.status = 'waiting_user';
+    task.leaseOwner = undefined;
+    task.leaseUntil = undefined;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'running',
+      to: 'waiting_user',
+    });
+    await this.appendEvent(taskId, 'task-waiting-user', { attempt, reason });
+    return true;
+  }
+
+  async wakeFromUser(taskId: string, workerId: string): Promise<TaskRecord | null> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'waiting_user') return null;
+    if (task.leaseUntil !== undefined && task.leaseUntil > now) return null;
+    const pending = [...this.approvals.values()].some(
+      record => record.taskId === taskId && isPendingApproval(record, now),
+    );
+    if (pending) return null;
+    task.status = 'running';
+    task.leaseOwner = workerId;
+    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'waiting_user',
+      to: 'running',
+    });
+    await this.appendEvent(taskId, 'task-woken', {
+      attempt: task.attempt,
+      reason: 'approval-decided',
+    });
+    return clone(task);
+  }
+
+  async createApproval(request: TaskApprovalRequest): Promise<TaskApprovalRecord> {
+    if (request.kind === 'permission' && request.callId) {
+      const existing = await this.findApprovalForCall(
+        request.taskId,
+        request.attempt,
+        request.callId,
+      );
+      if (existing) return existing;
+    }
+    const now = Date.now();
+    const record: TaskApprovalRecord = {
+      id: request.id ?? newApprovalId(),
+      taskId: request.taskId,
+      attempt: request.attempt,
+      kind: request.kind,
+      tool: request.tool,
+      argsJson: request.args === undefined ? undefined : JSON.stringify(request.args),
+      questionsJson: request.questions === undefined
+        ? undefined
+        : JSON.stringify(request.questions),
+      callId: request.callId,
+      status: 'pending',
+      createdAt: now,
+      expiresAt: request.expiresAt ?? approvalExpiresAt(now),
+    };
+    this.approvals.set(record.id, record);
+    await this.appendEvent(request.taskId, 'approval-required', {
+      approvalId: record.id,
+      attempt: record.attempt,
+      kind: record.kind,
+      tool: record.tool ?? null,
+      callId: record.callId ?? null,
+      expiresAt: record.expiresAt,
+    });
+    return clone(record);
+  }
+
+  async getApproval(approvalId: string): Promise<TaskApprovalRecord | null> {
+    const record = this.approvals.get(approvalId);
+    return record ? clone(record) : null;
+  }
+
+  async listApprovals(taskId: string): Promise<TaskApprovalRecord[]> {
+    return [...this.approvals.values()]
+      .filter(record => record.taskId === taskId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(clone);
+  }
+
+  async listPendingApprovals(taskId?: string): Promise<TaskApprovalRecord[]> {
+    const now = Date.now();
+    return [...this.approvals.values()]
+      .filter(record =>
+        isPendingApproval(record, now) &&
+        (taskId === undefined || record.taskId === taskId),
+      )
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(clone);
+  }
+
+  async decideApproval(approvalId: string, decision: ApprovalDecision): Promise<boolean> {
+    const now = Date.now();
+    const record = this.approvals.get(approvalId);
+    if (!record || !isPendingApproval(record, now)) return false;
+    record.status = decision.status;
+    record.decidedBy = decision.decidedBy;
+    record.answerJson = decision.answer === undefined
+      ? undefined
+      : JSON.stringify(decision.answer);
+    record.reason = decision.reason;
+    record.decidedAt = now;
+    await this.appendEvent(record.taskId, 'approval-decided', {
+      approvalId,
+      status: decision.status,
+      decidedBy: decision.decidedBy ?? null,
+      attempt: record.attempt,
+    });
+    return true;
+  }
+
+  async expireApprovals(now = Date.now()): Promise<number> {
+    let expired = 0;
+    for (const record of this.approvals.values()) {
+      if (record.status !== 'pending' || record.expiresAt > now) continue;
+      record.status = 'expired';
+      record.decidedAt = now;
+      expired++;
+      await this.appendEvent(record.taskId, 'approval-expired', {
+        approvalId: record.id,
+      });
+    }
+    return expired;
+  }
+
+  async findApprovalForCall(
+    taskId: string,
+    attempt: number,
+    callId: string,
+  ): Promise<TaskApprovalRecord | null> {
+    const record = [...this.approvals.values()]
+      .filter(candidate =>
+        candidate.taskId === taskId &&
+        candidate.attempt === attempt &&
+        candidate.callId === callId,
+      )
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+    return record ? clone(record) : null;
+  }
+
   async appendEvent(taskId: string, type: string, data: unknown): Promise<TaskEventRecord> {
     const event: TaskEventRecord = {
       seq: this.nextSeq++,
@@ -951,6 +1114,9 @@ export class MemoryTaskStore implements TaskStore {
         for (const processRecord of [...this.processes.values()]) {
           if (processRecord.taskId === task.id) this.processes.delete(processRecord.id);
         }
+        for (const approval of [...this.approvals.values()]) {
+          if (approval.taskId === task.id) this.approvals.delete(approval.id);
+        }
       }
     }
   }
@@ -961,6 +1127,7 @@ export class MemoryTaskStore implements TaskStore {
     this.checkpoints.clear();
     this.verifications.clear();
     this.processes.clear();
+    this.approvals.clear();
     this.nextSeq = 1;
   }
 }

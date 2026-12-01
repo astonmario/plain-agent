@@ -8,7 +8,7 @@
 
 import React, { useEffect, useRef, useCallback, useState } from 'react';
 import { Box, Text, Static, useApp } from 'ink';
-import type { AgentEvent, PlainAgent, SessionStorage, Session } from '@plain-agent/domain';
+import type { AgentEvent, AgentRuntime, RuntimeHost, Session } from '@plain-agent/domain';
 import { formatTokenCount, formatUsagePercent } from '@plain-agent/domain/usage-format';
 import { Message, MessageType, ToolCall } from '../types';
 import { MessageItem } from './MessageList';
@@ -30,12 +30,17 @@ export interface TuiInfo {
   project?: string;
 }
 
+/** 历史用量（与 agent.getHistoryUsage 的返回结构对齐） */
+interface HistoryUsage {
+  tokens: number;
+  maxTokens: number;
+  rawTokens?: number;
+  compressed?: boolean;
+}
+
 interface AppProps {
-  createAgent: (sessionId?: string) => Promise<PlainAgent> | PlainAgent;
-  submitTask?: (agent: PlainAgent, task: string) => Promise<string>;
-  stopTask?: (agent: PlainAgent, taskId?: string) => void;
-  /** 用于 /resume 列会话；null 表示无持久化 */
-  storage: SessionStorage | null;
+  /** 宿主：会话、事件、任务、历史的唯一入口（agent 实例由宿主持有） */
+  host: RuntimeHost;
   info: TuiInfo;
   /** 恢复的会话 id；不传 = 新会话 */
   sessionId?: string;
@@ -45,10 +50,8 @@ interface AppProps {
   onSwitchSession: (sessionId?: string) => void;
   /** cli 层擦屏重建（保留会话，清空消息显示） */
   onClearScreen: () => void;
-  /** agent 已完成事件订阅，可以安全启动任务恢复 */
-  onAgentReady?: (agent: PlainAgent) => void;
-  /** agent 销毁时通知 cli 层清理缓存 */
-  onAgentDestroy?: (sessionId: string) => void;
+  /** 会话已就绪（事件已订阅、历史已加载），可以安全启动任务恢复 */
+  onReady?: () => void;
 }
 
 const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s);
@@ -74,7 +77,9 @@ export default function App(props: AppProps) {
   /** 当前批次的工具调用 */
   const [toolCalls, setToolCalls] = useState<ToolCall[]>([]);
 
-  const agentRef = useRef<PlainAgent | null>(null);
+  const agentRef = useRef<AgentRuntime | null>(null);
+  /** 当前会话 id：会话生命周期由宿主统一持有，这里只记忆用于订阅/停止 */
+  const sessionRef = useRef<string | null>(null);
   const idRef = useRef(0);
   const streamRef = useRef('');
   const toolCallsRef = useRef<Map<string, ToolCall>>(new Map());
@@ -111,7 +116,7 @@ export default function App(props: AppProps) {
 
   const refreshUsage = useCallback(() => {
     try {
-      const u = agentRef.current?.getHistoryUsage();
+      const u = agentRef.current?.getHistoryUsage?.() as HistoryUsage | undefined;
       if (u) {
         setUsage({
           tokens: u.tokens,
@@ -248,24 +253,22 @@ export default function App(props: AppProps) {
       }
     };
 
+    let unsubscribe: (() => void) | null = null;
+
     (async () => {
-      const agent = await props.createAgent(props.sessionId);
-      if (cancelled) {
-        agent.destroy();
-        props.onAgentDestroy?.(agent.getSessionId());
-        return;
-      }
-      agentRef.current = agent;
-      agent.on('event', handler);
+      // 会话与 agent 实例由 RuntimeHost 持有：TUI 只订阅事件、读取历史，不负责实例化与销毁
+      const sessionId = props.sessionId ?? props.host.ensureSession();
+      if (cancelled) return;
+      sessionRef.current = sessionId;
+      agentRef.current = props.host.getOrCreateAgent(sessionId);
+      unsubscribe = props.host.subscribe(sessionId, (frame) => handler(frame.event));
 
       if (props.sessionId) {
-        const count = await agent.loadHistory();
+        const count = await props.host.switchSession(sessionId);
         if (cancelled) return;
-        const sessId = agent.getSessionId();
-        addMessage(MessageType.SYSTEM, `已恢复会话 ${sessId.slice(0, 8)}（${count} 条历史）`);
+        addMessage(MessageType.SYSTEM, `已恢复会话 ${sessionId.slice(0, 8)}（${count} 条历史）`);
         if (props.echoHistory !== false) {
-          const history = agent
-            .getMessages()
+          const history = (await props.host.messages(sessionId))
             .filter((m) => m.role === 'user' || m.role === 'assistant')
             .map((m) => ({
               role: m.role as 'user' | 'assistant',
@@ -283,11 +286,11 @@ export default function App(props: AppProps) {
       } else {
         addMessage(
           MessageType.SYSTEM,
-          `新会话 ${agent.getSessionId().slice(0, 8)} · ${props.info.model} · ${props.info.toolCount} 个工具${props.info.persisted ? '' : ' · 内存模式'}${props.info.project ? `\n项目: ${props.info.project}` : ''}`,
+          `新会话 ${sessionId.slice(0, 8)} · ${props.info.model} · ${props.info.toolCount} 个工具${props.info.persisted ? '' : ' · 内存模式'}${props.info.project ? `\n项目: ${props.info.project}` : ''}`,
         );
       }
       refreshUsage();
-      props.onAgentReady?.(agent);
+      props.onReady?.();
     })().catch((err) => {
       if (!cancelled) {
         addMessage(MessageType.ERROR, `初始化 agent 失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -295,29 +298,25 @@ export default function App(props: AppProps) {
     });
 
     return () => {
+      // 只退订，不销毁实例：agent 常驻宿主，切回会话/清屏时可直接复用
       cancelled = true;
-      const agent = agentRef.current;
-      if (agent) {
-        agent.off('event', handler);
-        agent.destroy();
-        props.onAgentDestroy?.(agent.getSessionId());
-        agentRef.current = null;
-      }
+      unsubscribe?.();
+      agentRef.current = null;
+      sessionRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Ctrl+C：运行中停止，空闲退出（InputBox/向导把 Esc/Ctrl+C 都路由到这里或自己处理）
   const handleCancel = useCallback(() => {
-    if (isProcessing && agentRef.current) {
+    if (isProcessing && sessionRef.current) {
       addMessage(MessageType.SYSTEM, 'Stopping agent...');
       setThinking(false);
-      if (props.stopTask) props.stopTask(agentRef.current);
-      else agentRef.current.stop();
+      props.host.stop(sessionRef.current);
     } else {
       exit();
     }
-  }, [isProcessing, addMessage, exit, props.stopTask]);
+  }, [isProcessing, addMessage, exit, props.host]);
 
   const switchSession = useCallback(
     (sessionId?: string) => {
@@ -355,20 +354,20 @@ export default function App(props: AppProps) {
         description: '查看历史会话列表',
         handler: () => {
           void (async () => {
-            if (!props.storage) {
+            if (!props.info.persisted) {
               addMessage(MessageType.SYSTEM, '内存模式：无历史会话。');
               return;
             }
-            const sessions = await props.storage.listSessions();
+            const sessions = await props.host.listSessions();
             if (sessions.length === 0) {
               addMessage(MessageType.SYSTEM, '没有历史会话。');
               return;
             }
-            const currentId = agentRef.current?.getSessionId();
+            const currentId = sessionRef.current;
             const lines: string[] = [];
             for (let i = 0; i < sessions.length; i++) {
               const s = sessions[i];
-              const msgs = await props.storage!.loadMessages(s.id).catch(() => [] as unknown[]);
+              const msgs = await props.host.messages(s.id).catch(() => [] as unknown[]);
               const mark = s.id === currentId ? '●' : ' ';
               const time = new Date(s.updatedAt).toLocaleString();
               lines.push(
@@ -385,7 +384,7 @@ export default function App(props: AppProps) {
         description: '恢复历史会话',
         handler: () => {
           void (async () => {
-            const sessions = props.storage ? await props.storage.listSessions() : [];
+            const sessions = await props.host.listSessions();
             if (sessions.length === 0) {
               addMessage(MessageType.SYSTEM, '没有可恢复的会话。');
               return;
@@ -425,7 +424,7 @@ export default function App(props: AppProps) {
         handler: () => {
           void (async () => {
             try {
-              await agentRef.current?.compressHistory();
+              await agentRef.current?.compressHistory?.();
               addMessage(MessageType.SYSTEM, '压缩完成');
             } catch (err) {
               addMessage(MessageType.ERROR, `压缩失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -438,10 +437,8 @@ export default function App(props: AppProps) {
         name: '/stop',
         description: '停止当前任务',
         handler: () => {
-          const agent = agentRef.current;
-          if (!agent) return;
-          if (props.stopTask) props.stopTask(agent);
-          else agent.stop();
+          const sessionId = sessionRef.current;
+          if (sessionId) props.host.stop(sessionId);
         },
       },
       {
@@ -455,23 +452,21 @@ export default function App(props: AppProps) {
   /** 提交任务（用户消息由 agent 的 'user' 事件渲染，这里不本地添加，避免重复） */
   const runTask = useCallback(
     (value: string) => {
-      if (!agentRef.current) {
+      const sessionId = sessionRef.current;
+      if (!sessionId) {
         addMessage(MessageType.ERROR, 'Agent 未就绪，请稍后再试。');
         return;
       }
       setPendingOptions(null);
       setIsProcessing(true);
-      const submission = props.submitTask
-        ? props.submitTask(agentRef.current, value)
-        : agentRef.current.submit(value);
-      submission.catch((err) => {
+      props.host.submit(sessionId, value).catch((err) => {
         if (err instanceof Error && err.name !== 'AbortError') {
           addMessage(MessageType.ERROR, `提交失败: ${err.message}`);
         }
         setIsProcessing(false);
       });
     },
-    [addMessage, props.submitTask],
+    [addMessage, props.host],
   );
 
   const handleSubmit = (value: string) => {

@@ -4,6 +4,9 @@
  * 职责：环境装配（.env / API Key / 存储）、启动参数（--resume/--continue/--sessions）、
  * 以及 Ink 实例生命周期。
  *
+ * 会话实例、事件路由、任务与工作区统一由 RuntimeHost 持有（与 Server/Desktop 同一套
+ * Runtime API），这里只把 CLI 专属环境注入 createAgent，TUI 只负责渲染。
+ *
  * 会话切换/清屏必须 unmount 旧 Ink 实例 + 清屏转义码 + 重新 render：
  * Ink 的 fullStaticOutput 是 append-only，<Static> 已写入终端 scrollback 的旧消息
  * 在同一实例内无法清除（借鉴 any-code/tui 的教训）。
@@ -13,6 +16,7 @@ import React from 'react';
 import { render } from 'ink';
 import {
   PlainAgent,
+  RuntimeHost,
   SQLiteStorage,
   MemoryStorage,
   TaskOrchestrator,
@@ -21,7 +25,6 @@ import {
   loadProjectMcp,
 } from '@plain-agent/domain';
 import type {
-  SessionStorage,
   PermissionMode,
   Tool,
   TaskStore,
@@ -153,14 +156,13 @@ const info = {
   project: workspace,
 };
 
-const sessionAgents = new Map<string, PlainAgent>();
-
-function createAgent(sessionId?: string): PlainAgent {
-  if (sessionId) {
-    const existing = sessionAgents.get(sessionId);
-    if (existing) return existing;
-  }
-
+/**
+ * 单个会话的 agent 工厂。
+ *
+ * 会话实例、事件路由与生命周期统一由 RuntimeHost 持有；这里只装配 CLI 专属环境
+ * （LLM 配置、工具与 MCP、TUI 提示词、权限模式、历史压缩阈值）。
+ */
+function createPlainAgent(sessionId: string): PlainAgent {
   const llmConfig = {
     provider: 'openai' as const,
     apiKey: process.env.API_KEY!,
@@ -168,7 +170,7 @@ function createAgent(sessionId?: string): PlainAgent {
     baseUrl: info.baseUrl,
   };
 
-  const agent = new PlainAgent({
+  return new PlainAgent({
     llm: llmConfig,
     tools: [...getBuiltinTools(), ...mcpTools],
     enableSubagents: true,
@@ -192,18 +194,35 @@ function createAgent(sessionId?: string): PlainAgent {
       keepRecentMessages: 10,
     },
   });
-
-  sessionAgents.set(agent.getSessionId(), agent);
-  return agent;
 }
+
+// 编排器按需反查会话实例，因此 host 先声明、在编排器之后赋值
+let host: RuntimeHost;
 
 const taskOrchestrator = new TaskOrchestrator({
   taskStore,
   sessionStorage: storage,
   workerId: `cli-${process.pid}`,
   workspaceRoot: workspace,
-  createAgent: (sessionId) => createAgent(sessionId),
+  // 编排器需要 PlainAgent 的 runTurn/resume；会话实例由 RuntimeHost 统一持有
+  createAgent: (sessionId) => host.getOrCreateAgent(sessionId) as PlainAgent,
   prepareAgent: (agent) => agent.loadHistory().then(() => undefined),
+});
+
+// 会话/事件/任务/工作区全部收口到共享宿主，TUI 只做渲染
+host = new RuntimeHost({
+  storage,
+  createAgent: (sessionId) => createPlainAgent(sessionId),
+  defaultWorkspace: () => workspace,
+  runTask: (sessionId, task, taskId, agent) =>
+    taskOrchestrator.run(sessionId, task, taskId, agent as PlainAgent, { verification }),
+  cancelTask: async (sessionId, taskId) => {
+    if (taskId) {
+      await taskOrchestrator.cancel(taskId);
+    } else {
+      await taskOrchestrator.cancelSession(sessionId);
+    }
+  },
 });
 
 // ---- 启动参数 ----
@@ -272,7 +291,7 @@ async function main(): Promise<void> {
 
   // --sessions：列出会话并退出
   if (argv.includes('--sessions')) {
-    const sessions = await storage.listSessions();
+    const sessions = await host.listSessions();
     if (sessions.length === 0) {
       console.log('没有会话记录。');
     } else {
@@ -294,7 +313,7 @@ async function main(): Promise<void> {
   if (resumeId) {
     sessionId = resumeId;
   } else if (isContinue) {
-    const sessions = await storage.listSessions();
+    const sessions = await host.listSessions();
     const recent = sessions.sort((a, b) => b.updatedAt - a.updatedAt)[0];
     if (recent) {
       sessionId = recent.id;
@@ -313,26 +332,13 @@ async function main(): Promise<void> {
     }
     inkInstance = render(
       <App
-        createAgent={createAgent}
-        submitTask={(agent, task) =>
-          taskOrchestrator.run(agent.getSessionId(), task, undefined, agent, { verification })
-        }
-        stopTask={(agent, taskId) => {
-          if (taskId) {
-            void taskOrchestrator.cancel(taskId);
-          } else {
-            void taskOrchestrator.cancelSession(agent.getSessionId());
-          }
-          // 兜底：无论 orchestrator 是否接住，都直接中断 agent 的控制器（幂等）
-          agent.stop(taskId);
-        }}
-        storage={storage}
+        host={host}
         info={info}
         sessionId={sid}
         echoHistory={opts?.echoHistory}
         onSwitchSession={(nextSid) => startApp(nextSid)}
         onClearScreen={() => startApp(sid, { echoHistory: false })}
-        onAgentReady={() => {
+        onReady={() => {
           // 等 UI 订阅完事件再恢复，避免恢复任务的进度事件丢失
           if (recovered) return;
           recovered = true;
@@ -340,22 +346,20 @@ async function main(): Promise<void> {
             console.error('Failed to recover persisted tasks:', error);
           });
         }}
-        onAgentDestroy={(destroyedSessionId) => {
-          sessionAgents.delete(destroyedSessionId);
-        }}
       />,
     );
   };
   startApp(sessionId);
 
-  // 清理 MCP 连接（进程退出时）
+  // 清理 MCP 连接与 agent 实例（进程退出时；后台进程由 agent.destroy 统一终止）
   const shutdown = () => {
     taskOrchestrator.shutdown();
+    host.destroy();
     void mcpCleanup?.();
   };
   process.on('exit', shutdown);
   process.on('SIGINT', async () => {
-    taskOrchestrator.shutdown();
+    shutdown();
     await mcpCleanup?.();
     process.exit(0);
   });

@@ -6,8 +6,8 @@
 import React from 'react';
 import { render } from 'ink';
 import { Stream } from 'stream';
-import { PlainAgent, MemoryStorage, getBuiltinTools } from '@plain-agent/domain';
-import type { AgentEvent, SessionStorage } from '@plain-agent/domain';
+import { PlainAgent, MemoryStorage, RuntimeHost, getBuiltinTools } from '@plain-agent/domain';
+import type { AgentEvent } from '@plain-agent/domain';
 import App from '../src/components/App';
 
 let pass = 0, fail = 0;
@@ -61,20 +61,21 @@ class ProbeBoundary extends React.Component<{ children: React.ReactNode }, { err
 }
 
 (async () => {
+  const storage = new MemoryStorage();
   const agent = new PlainAgent({
     llm: { provider: 'openai', apiKey: 'dummy', model: 'test' },
     tools: getBuiltinTools(),
-    storage: new MemoryStorage(),
+    storage,
     permissionMode: 'trust',
   });
-  const noStorage = { listSessions: async () => [] } as unknown as SessionStorage;
+  // 宿主持有会话与事件路由；测试直接注入事件验证 TUI 渲染
+  const host = new RuntimeHost({ storage, createAgent: () => agent });
 
   const { stream: stdout, output } = makeStdout();
   const app = render(
     <ProbeBoundary>
       <App
-        createAgent={() => agent}
-        storage={noStorage}
+        host={host}
         info={{ model: 'test', toolCount: 20, persisted: false }}
         onSwitchSession={() => {}}
         onClearScreen={() => {}}
@@ -133,7 +134,7 @@ class ProbeBoundary extends React.Component<{ children: React.ReactNode }, { err
   check('interaction 事件不崩溃', true);
 
   app.unmount();
-  agent.destroy();
+  host.destroy();
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();

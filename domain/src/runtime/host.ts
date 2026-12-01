@@ -16,10 +16,17 @@ import { basename, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AgentEvent, Session, SessionStorage } from '../types';
 import type { AgentRuntime } from './types';
+import { newTraceId } from './trace';
 
 export interface StreamFrame {
   seq: number;
   event: AgentEvent;
+}
+
+/** 排队中的任务：traceId 与任务一起排队，否则重放时无法还原当时的 trace */
+interface QueuedTask {
+  task: string;
+  traceId: string;
 }
 
 export interface RuntimeEvent {
@@ -39,6 +46,7 @@ export interface RuntimeHostOptions {
     task: string,
     taskId: string | undefined,
     agent: AgentRuntime,
+    traceId?: string,
   ) => Promise<string>;
   /** 取消任务时同步通知执行器（orchestrator.cancel / cancelSession） */
   cancelTask?: (sessionId: string, taskId?: string) => Promise<void> | void;
@@ -54,7 +62,7 @@ export class RuntimeHost {
   private readonly entries = new Map<string, Entry>();
   private readonly globalListeners = new Set<(event: RuntimeEvent) => void>();
   private readonly running = new Map<string, boolean>();
-  private readonly queues = new Map<string, string[]>();
+  private readonly queues = new Map<string, QueuedTask[]>();
   private currentSessionId: string | null = null;
   private workspace: { path: string; name: string } | null = null;
   /** 当前工作区是否由用户显式选择（false = 默认工作区） */
@@ -188,18 +196,26 @@ export class RuntimeHost {
 
   /**
    * 入队式提交（服务器语义）：运行中则排队，返回本次 run 的事件水位。
+   * traceId 可由上游（HTTP traceparent）注入；缺省时本次提交自己生成一条。
    */
-  run(sessionId: string, task: string): { status: 'started' | 'queued'; startSeq: number } {
+  run(
+    sessionId: string,
+    task: string,
+    traceId?: string,
+  ): { status: 'started' | 'queued'; startSeq: number; traceId: string } {
     const entry = this.ensureEntry(sessionId);
     const startSeq = entry.frames.length;
+    const effectiveTraceId = traceId ?? newTraceId();
     if (this.isRunning(sessionId)) {
       const queue = this.queues.get(sessionId) ?? [];
-      queue.push(task);
+      queue.push({ task, traceId: effectiveTraceId });
       this.queues.set(sessionId, queue);
-      return { status: 'queued', startSeq };
+      return { status: 'queued', startSeq, traceId: effectiveTraceId };
     }
-    void this.execute(sessionId, task).catch((error) => this.recordError(sessionId, error));
-    return { status: 'started', startSeq };
+    void this.execute(sessionId, task, undefined, effectiveTraceId).catch((error) =>
+      this.recordError(sessionId, error),
+    );
+    return { status: 'started', startSeq, traceId: effectiveTraceId };
   }
 
   /** 停止：sessionId 为空时停止所有会话 */
@@ -224,7 +240,7 @@ export class RuntimeHost {
   }
 
   queuedTasks(sessionId: string): string[] {
-    return this.queues.get(sessionId)?.slice() ?? [];
+    return this.queues.get(sessionId)?.map((item) => item.task) ?? [];
   }
 
   isRunning(sessionId: string): boolean {
@@ -379,20 +395,26 @@ export class RuntimeHost {
     }
   }
 
-  private async execute(sessionId: string, task: string, taskId?: string): Promise<string> {
+  private async execute(
+    sessionId: string,
+    task: string,
+    taskId?: string,
+    traceId?: string,
+  ): Promise<string> {
     const entry = this.ensureEntry(sessionId);
     this.running.set(sessionId, true);
     try {
       const runner = this.options.runTask;
       return runner
-        ? await runner(sessionId, task, taskId, entry.agent)
+        ? await runner(sessionId, task, taskId, entry.agent, traceId)
         : await entry.agent.submit(task, taskId);
     } finally {
       this.running.set(sessionId, false);
       const queue = this.queues.get(sessionId);
       const next = queue?.shift();
       if (next !== undefined) {
-        void this.execute(sessionId, next).catch((error) => this.recordError(sessionId, error));
+        void this.execute(sessionId, next.task, undefined, next.traceId)
+          .catch((error) => this.recordError(sessionId, error));
       }
     }
   }

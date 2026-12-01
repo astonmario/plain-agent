@@ -24,6 +24,7 @@ import type {
   WorkerRecord,
   WorkerRegistration,
 } from './workers';
+import type { SpanRecord } from '../runtime/trace';
 
 export type TaskTerminalStatus = 'completed' | 'failed' | 'cancelled';
 
@@ -181,6 +182,15 @@ export interface TaskStore {
 
   appendEvent(taskId: string, type: string, data: unknown): Promise<TaskEventRecord>;
   listEvents(taskId: string, afterSeq?: number): Promise<TaskEventRecord[]>;
+
+  /**
+   * P3：写一个已结束的 span（trace 观测）。
+   * 与任务事件分开存：span 是"花了多久、调用了几次"的度量，
+   * 事件是"发生了什么"的状态机记录，两者生命周期不同。
+   */
+  saveSpan(span: SpanRecord): Promise<void>;
+  /** 读 span（按 start 升序）；不给条件时返回最近的 limit 条 */
+  listSpans(filter?: { traceId?: string; taskId?: string; limit?: number }): Promise<SpanRecord[]>;
 
   /**
    * running -> verifying（原子）。

@@ -143,6 +143,33 @@ const post = (app: ReturnType<typeof buildApp>, url: string, body: unknown) =>
   const res404 = await app.request('/api/sessions/nope/stream');
   check('未知会话 stream 404', res404.status === 404);
 
+  // ---- trace 注入（P3）----
+  const inboundTrace = '4bf92f3577b34da6a3ce929d0e0e4736';
+  const resTraced = await app.request(`/api/sessions/${sessionId}/run`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      traceparent: `00-${inboundTrace}-00f067aa0ba902b7-01`,
+    },
+    body: JSON.stringify({ task: 'traced' }),
+  });
+  check(
+    'traceparent 回显到 X-Trace-Id',
+    resTraced.headers.get('x-trace-id') === inboundTrace,
+    resTraced.headers.get('x-trace-id') ?? '',
+  );
+  await readSse(resTraced);
+
+  // 非法 traceparent 不应让请求失败，只是回落到自动生成的 trace
+  const resBadTrace = await app.request(`/api/sessions/${sessionId}/queue`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', traceparent: 'garbage' },
+    body: JSON.stringify({ task: 'no-trace' }),
+  });
+  const badTraceBody = await resBadTrace.json() as { traceId?: string };
+  check('非法 traceparent 自动生成 traceId', resBadTrace.status === 200 && !!badTraceBody.traceId && badTraceBody.traceId !== inboundTrace);
+  await sleep(50); // 等这次 run 收尾，避免它影响后面的排队断言
+
   // 排队：闸门挡住第一个任务，第二个进队列
   fake!.blockOnGate();
   const q1 = await (await post(app, `/api/sessions/${sessionId}/queue`, { task: 'blocked' })).json() as { status: string };
@@ -183,6 +210,10 @@ const post = (app: ReturnType<typeof buildApp>, url: string, body: unknown) =>
   const resMissing = await app.request('/api/tasks/not-exist');
   check('未知任务详情 404', resMissing.status === 404);
 
+  const resSpans = await app.request(`/api/tasks/${tasks[0].id}/spans`);
+  const spansBody = await resSpans.json() as { spans: unknown[] };
+  check('任务 spans 200', resSpans.status === 200 && Array.isArray(spansBody.spans));
+
   const resApprovals = await app.request('/api/tasks/approvals');
   const { approvals } = await resApprovals.json() as { approvals: unknown[] };
   check('待审批列表为空数组', resApprovals.status === 200 && Array.isArray(approvals) && approvals.length === 0);
@@ -205,6 +236,20 @@ const post = (app: ReturnType<typeof buildApp>, url: string, body: unknown) =>
   // 删除会话：agent 销毁
   const resDel = await app.request(`/api/sessions/${sessionId}`, { method: 'DELETE' });
   check('删除会话', resDel.status === 200 && fake!.destroyed === true && !manager.has(sessionId));
+
+  // ---- 指标端点（P3-A）----
+  await sleep(50); // 任务终态的耗时指标是异步补记的
+  const resMetrics = await app.request('/metrics');
+  const metricsText = await resMetrics.text();
+  check('metrics 200', resMetrics.status === 200);
+  check(
+    'metrics 是 Prometheus 文本',
+    (resMetrics.headers.get('content-type') ?? '').includes('text/plain'),
+    resMetrics.headers.get('content-type') ?? '',
+  );
+  check('metrics 暴露队列水位', /^queue_depth \d+$/m.test(metricsText), metricsText.slice(0, 200));
+  check('metrics 记录任务耗时', metricsText.includes('task_duration_ms_count'), metricsText.slice(0, 400));
+  check('metrics 带 HELP/TYPE', metricsText.includes('# TYPE queue_depth gauge'));
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

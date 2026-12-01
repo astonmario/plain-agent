@@ -18,6 +18,7 @@ import { formatProcessResults } from './processes';
 import type { TaskProcessRecord } from './processes';
 import { WakeupCoordinator } from './wakeup';
 import type { TaskWakeupInput } from './wakeup';
+import { metrics } from '../runtime/metrics';
 
 /** waiting_process 期间返回给调用方的占位文本（不是任务结果）。 */
 const WAITING_PROCESS_TEXT =
@@ -70,6 +71,11 @@ export interface TaskOrchestratorConfig {
 export interface TaskRunOptions {
   /** Verification policy for a task created by this call. Ignored when taskId is given. */
   verification?: TaskVerificationPolicy;
+  /**
+   * 上游传入的 traceId（HTTP traceparent）。
+   * 记在本进程内，审批/唤醒恢复时沿用，让同一任务落在同一条 trace 上。
+   */
+  traceId?: string;
 }
 
 export interface TaskRecoveryResult {
@@ -88,6 +94,9 @@ const TERMINAL: ReadonlySet<TaskStatus> = new Set([
   'failed',
   'cancelled',
 ]);
+
+/** 进程内记住的 taskId -> traceId 条数上限（LRU 淘汰） */
+const TASK_TRACE_LIMIT = 1000;
 
 const PERSISTED_AGENT_EVENTS = new Set<AgentEvent['type']>([
   'task-start',
@@ -117,6 +126,8 @@ export class TaskOrchestrator extends EventEmitter {
   private readonly turnMaxIterations: number;
   /** 当前进程中每个 taskId 对应的执行 Promise；用于合并重复 run/resume 请求。 */
   private readonly active = new Map<string, Promise<string>>();
+  /** taskId -> traceId；恢复（审批/唤醒）时沿用，避免同一任务分裂成多条 trace */
+  private readonly taskTraceIds = new Map<string, string>();
   /** 当前正在执行任务的 Agent 实例，cancel 时通过它中断工具/模型调用。 */
   private readonly activeAgents = new Map<string, PlainAgent>();
   /** 本地缓存 taskId -> 当前租约（attempt + leaseId），用于区分执行批次并防止旧批次清理新批次状态。 */
@@ -192,6 +203,7 @@ export class TaskOrchestrator extends EventEmitter {
     if (!taskId && task.prompt !== prompt) {
       throw new Error(`Task ${task.id} prompt mismatch`);
     }
+    if (options.traceId) this.rememberTrace(task.id, options.traceId);
     // Verifying tasks are resumed, never re-executed: claiming would bump the attempt.
     if (task.status === 'verifying') return this.resume(task.id);
 
@@ -207,6 +219,16 @@ export class TaskOrchestrator extends EventEmitter {
     };
     void execution.then(clearActive, clearActive);
     return execution;
+  }
+
+  /** 记住任务的 traceId；超过上限按最久未用淘汰（只是可观测信息，丢了不影响状态机） */
+  private rememberTrace(taskId: string, traceId: string): void {
+    this.taskTraceIds.delete(taskId);
+    this.taskTraceIds.set(taskId, traceId);
+    if (this.taskTraceIds.size > TASK_TRACE_LIMIT) {
+      const oldest = this.taskTraceIds.keys().next().value;
+      if (oldest !== undefined) this.taskTraceIds.delete(oldest);
+    }
   }
 
   async resume(taskId: string): Promise<string> {
@@ -286,6 +308,7 @@ export class TaskOrchestrator extends EventEmitter {
     }
     // 先让存储层清理过期 lease，再按清理后的可恢复列表决定本进程能否接管。
     const expired = await this.config.taskStore.recoverExpiredTasks();
+    metrics.inc('lease_expired_total', '回收的过期租约数', undefined, expired);
     await this.config.taskStore.expireApprovals();
     // P3-D：先把已登记的外部事件（进程结束 / 审批决策）处理掉，
     // 这样下面的根任务扫描看到的就是最新状态。
@@ -821,7 +844,7 @@ export class TaskOrchestrator extends EventEmitter {
           runTurn?: (
             taskId: string,
             prompt: string,
-            options?: { maxIterations?: number },
+            options?: { maxIterations?: number; traceId?: string },
           ) => Promise<{
             status: string;
             output?: string;
@@ -834,6 +857,7 @@ export class TaskOrchestrator extends EventEmitter {
           resume?: (
             taskId: string,
             checkpointId?: string,
+            options?: { traceId?: string },
           ) => Promise<{
             status: string;
             output?: string;
@@ -847,15 +871,18 @@ export class TaskOrchestrator extends EventEmitter {
 
         // Agent 的最终回答；只有验证流程允许完成后才作为成功结果写入任务记录。
         let output: string;
+        // 本任务的 traceId（若上游给过）；缺失时由 Agent 回落到会话级 trace
+        const traceId = this.taskTraceIds.get(taskId);
 
         if (typeof durableAgent.runTurn === 'function' && typeof durableAgent.resume === 'function') {
           await (runningAgent as any).recoverPendingSubagents?.(taskId);
           // 每个 turn 限制模型迭代数，暂停后在同一 attempt 内续跑，并在续跑间隔续租。
           // turn 是当前有界执行段的结果；paused 只结束这一段，不结束任务 attempt。
           let turn = claimed.checkpointId
-            ? await durableAgent.resume(claimed.id, claimed.checkpointId)
+            ? await durableAgent.resume(claimed.id, claimed.checkpointId, { traceId })
             : await durableAgent.runTurn(claimed.id, claimed.prompt, {
               maxIterations: this.turnMaxIterations,
+              traceId,
             });
 
           while (turn.status === 'paused') {
@@ -872,7 +899,7 @@ export class TaskOrchestrator extends EventEmitter {
             if (!renewed) {
               throw leaseLostError(taskId, claimed.attempt);
             }
-            turn = await durableAgent.resume(claimed.id, turn.checkpointId);
+            turn = await durableAgent.resume(claimed.id, turn.checkpointId, { traceId });
           }
 
           if (turn.status === 'waiting_child') {

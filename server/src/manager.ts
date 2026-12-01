@@ -25,9 +25,10 @@ import type {
   TaskStore,
   TaskVerificationRecord,
 } from '@plain-agent/domain';
-import { RuntimeHost, TaskOrchestrator, submitInteractionAnswer } from '@plain-agent/domain';
+import { RuntimeHost, TaskOrchestrator, submitInteractionAnswer, metrics } from '@plain-agent/domain';
 import { TaskStoreQueue, WorkerPool, WorkerRegistry } from '@plain-agent/domain';
-import type { AgentRuntime } from '@plain-agent/domain';
+import type { AgentRuntime, RuntimeEvent, SpanRecord } from '@plain-agent/domain';
+import { errorFields, log } from './logger';
 
 /** SSE 帧：seq 为会话累积事件历史下标，客户端用 since=seq 断线续传 */
 export interface StreamFrame {
@@ -130,7 +131,7 @@ export class AgentManager {
           await this.orchestrator.runLeased(lease.taskId, lease.attempt, lease.leaseId);
         },
         onError: (error) => {
-          console.error('Worker pool tick failed:', error);
+          log('error', 'worker pool tick failed', errorFields(error));
         },
       })
       : null;
@@ -138,8 +139,14 @@ export class AgentManager {
     this.host = new RuntimeHost({
       storage: deps.storage,
       createAgent: deps.createAgent,
-      runTask: (sessionId, task, taskId, agent) =>
-        this.orchestrator.run(sessionId, task, taskId, agent as unknown as PlainAgent),
+      runTask: (sessionId, task, taskId, agent, traceId) =>
+        this.orchestrator.run(
+          sessionId,
+          task,
+          taskId,
+          agent as unknown as PlainAgent,
+          { traceId },
+        ),
       cancelTask: async (sessionId, taskId) => {
         if (taskId) {
           await this.orchestrator.cancel(taskId);
@@ -152,6 +159,15 @@ export class AgentManager {
     for (const kind of TASK_NOTIFY_EVENTS) {
       this.orchestrator.on(kind, (payload: unknown) => this.pushTaskFrame(kind, payload));
     }
+
+    // 指标：任务终态耗时与失败数。放在适配器而不是 core，
+    // 因为「任务」是调度层概念，CLI/嵌入场景不必然走编排器。
+    this.orchestrator.on('task-completed', (payload: unknown) => {
+      this.recordTaskOutcome(payload, 'completed');
+    });
+    this.orchestrator.on('task-failed', (payload: unknown) => {
+      this.recordTaskOutcome(payload, 'failed');
+    });
   }
 
   has(sessionId: string): boolean {
@@ -207,8 +223,12 @@ export class AgentManager {
     return this.host.frames(sessionId);
   }
 
-  run(sessionId: string, task: string): { status: 'started' | 'queued'; startSeq: number } {
-    return this.host.run(sessionId, task);
+  run(
+    sessionId: string,
+    task: string,
+    traceId?: string,
+  ): { status: 'started' | 'queued'; startSeq: number; traceId: string } {
+    return this.host.run(sessionId, task, traceId);
   }
 
   subscribe(
@@ -275,6 +295,56 @@ export class AgentManager {
     this.orchestrator.shutdown();
   }
 
+  // ============ 可观测（P3）============
+
+  /** 调度池槽位上限；未启用池时为 0 */
+  get workerSlots(): number {
+    return this.workerPool?.slots ?? 0;
+  }
+
+  /** 当前占用的槽位 */
+  get workerActive(): number {
+    return this.workerPool?.activeCount() ?? 0;
+  }
+
+  /**
+   * 全局事件流（只读旁路）。
+   * 适配器用它做结构化日志/审计，不参与渲染，因此返回取消订阅函数。
+   */
+  observeEvents(listener: (event: RuntimeEvent) => void): () => void {
+    return this.host.onEvent(listener);
+  }
+
+  /** 指标用的任务计数：只查非终态，避免全表扫描 */
+  async taskCounts(): Promise<{ queued: number; running: number; waiting: number }> {
+    const [queued, running, waiting] = await Promise.all([
+      this.taskStore.listTasks({ status: 'queued' }),
+      this.taskStore.listTasks({ status: 'running' }),
+      this.taskStore.listTasks({
+        status: ['waiting_child', 'waiting_process', 'waiting_user', 'blocked', 'verifying', 'paused'],
+      }),
+    ]);
+    return { queued: queued.length, running: running.length, waiting: waiting.length };
+  }
+
+  /** 任务进入终态：记录耗时与失败数；起点从库里取，进程重启后接管的旧任务同样有值 */
+  private recordTaskOutcome(payload: unknown, outcome: 'completed' | 'failed'): void {
+    if (outcome === 'failed') {
+      metrics.inc('task_failures_total', '任务失败次数');
+    }
+    const taskId = (payload as { taskId?: unknown } | null)?.taskId;
+    if (typeof taskId !== 'string') return;
+    void this.taskStore
+      .getTask(taskId)
+      .then((task) => {
+        if (!task) return;
+        metrics.observe('task_duration_ms', '任务耗时（创建到终态）', Date.now() - task.createdAt, { outcome });
+      })
+      .catch(() => {
+        // 指标缺失不影响任务状态机
+      });
+  }
+
   /** 最近的任务，按更新时间倒序。 */
   async listTasks(limit = 50): Promise<TaskRecord[]> {
     const tasks = await this.taskStore.listTasks();
@@ -298,6 +368,11 @@ export class AgentManager {
 
   listPendingApprovals(): Promise<TaskApprovalRecord[]> {
     return this.taskStore.listPendingApprovals();
+  }
+
+  /** 任务的 span 时间线（P3 trace 查询）；按开始时间升序 */
+  listSpans(taskId: string): Promise<SpanRecord[]> {
+    return this.taskStore.listSpans({ taskId });
   }
 
   /**

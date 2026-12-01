@@ -4,6 +4,7 @@
  */
 
 import type { ChatMessage, LLMConfig, ToolSchema } from './types';
+import { metrics } from './runtime/metrics';
 
 // ============ 响应类型 ============
 
@@ -49,7 +50,52 @@ function sleep(ms: number): Promise<void> {
 
 // ============ 核心请求函数 ============
 
+/**
+ * 带重试的 HTTP 请求。
+ *
+ * 计数口径是"一次逻辑调用"而不是"一次 HTTP 尝试"：重试不算多次 LLM 调用，
+ * 否则 llm_calls_total 会把 429 重试放大成虚高成功率分母。
+ */
 async function request(
+  config: LLMConfig,
+  messages: ChatMessage[],
+  tools: ToolSchema[],
+  stream: boolean,
+  signal?: AbortSignal
+): Promise<Response> {
+  const startedAt = Date.now();
+  try {
+    const res = await sendRequest(config, messages, tools, stream, signal);
+    recordLLMCall(config.model, stream, 'ok', Date.now() - startedAt);
+    return res;
+  } catch (error) {
+    const status = error instanceof Error && error.name === 'AbortError' ? 'cancelled' : 'error';
+    recordLLMCall(config.model, stream, status, Date.now() - startedAt);
+    throw error;
+  }
+}
+
+function recordLLMCall(model: string, stream: boolean, status: string, durationMs: number): void {
+  const labels = { model, stream: String(stream), status };
+  metrics.inc('llm_calls_total', 'LLM 逻辑调用次数', labels);
+  metrics.observe('llm_call_duration_ms', 'LLM 调用耗时', durationMs, { model, stream: String(stream) });
+}
+
+/** 记录 token 用量；provider 没返回 usage（流式默认不返回）时静默跳过 */
+function recordUsage(model: string, usage: unknown): void {
+  if (!usage || typeof usage !== 'object') return;
+  const raw = usage as Record<string, unknown>;
+  const prompt = Number(raw.prompt_tokens);
+  const completion = Number(raw.completion_tokens);
+  if (Number.isFinite(prompt)) {
+    metrics.inc('llm_tokens_total', 'LLM token 用量', { model, kind: 'prompt' }, prompt);
+  }
+  if (Number.isFinite(completion)) {
+    metrics.inc('llm_tokens_total', 'LLM token 用量', { model, kind: 'completion' }, completion);
+  }
+}
+
+async function sendRequest(
   config: LLMConfig,
   messages: ChatMessage[],
   tools: ToolSchema[],
@@ -123,6 +169,8 @@ export async function callLLM(
     throw new LLMError(500, 'No choices in response');
   }
 
+  recordUsage(config.model, data.usage);
+
   return {
     role: 'assistant',
     content: choice.message?.content || null,
@@ -168,6 +216,8 @@ export async function* streamLLM(
 
         try {
           const json = JSON.parse(payload);
+          // 部分 provider（如设置了 stream_options.include_usage）会在最后一块带回用量
+          if (json.usage) recordUsage(config.model, json.usage);
           const delta = json.choices?.[0]?.delta;
 
           if (!delta) continue;

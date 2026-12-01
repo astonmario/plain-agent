@@ -34,6 +34,7 @@ import type {
   WorkerRecord,
   WorkerRegistration,
 } from './workers';
+import type { SpanRecord } from '../runtime/trace';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 const CLAIMABLE_STATUSES = ['queued', 'running'] as const;
@@ -113,6 +114,27 @@ export class SQLiteTaskStore implements TaskStore {
         ON task_events(task_id, seq);
       CREATE INDEX IF NOT EXISTS idx_task_checkpoints_task
         ON task_checkpoints(task_id, created_at);
+
+      -- P3：trace span。故意不做外键：交互式会话的 span 没有 task_id，
+      -- 清理逻辑由 deleteTasksBySession 按 session_id 兜底。
+      CREATE TABLE IF NOT EXISTS spans (
+        span_id TEXT PRIMARY KEY,
+        trace_id TEXT NOT NULL,
+        parent_span_id TEXT,
+        task_id TEXT,
+        session_id TEXT,
+        name TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        end INTEGER,
+        duration_ms INTEGER,
+        status TEXT,
+        attrs_json TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_spans_trace
+        ON spans(trace_id, start);
+      CREATE INDEX IF NOT EXISTS idx_spans_task
+        ON spans(task_id, start);
 
       CREATE TABLE IF NOT EXISTS task_verifications (
         id TEXT PRIMARY KEY,
@@ -2266,6 +2288,62 @@ export class SQLiteTaskStore implements TaskStore {
     }));
   }
 
+  async saveSpan(span: SpanRecord): Promise<void> {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO spans
+        (span_id, trace_id, parent_span_id, task_id, session_id, name, start, end, duration_ms, status, attrs_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      span.spanId,
+      span.traceId,
+      span.parentSpanId ?? null,
+      span.taskId ?? null,
+      span.sessionId ?? null,
+      span.name,
+      span.start,
+      span.end ?? null,
+      span.durationMs ?? null,
+      span.status ?? null,
+      span.attrs === undefined ? null : encode(span.attrs),
+    );
+  }
+
+  async listSpans(
+    filter: { traceId?: string; taskId?: string; limit?: number } = {},
+  ): Promise<SpanRecord[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter.traceId) {
+      where.push('trace_id = ?');
+      params.push(filter.traceId);
+    }
+    if (filter.taskId) {
+      where.push('task_id = ?');
+      params.push(filter.taskId);
+    }
+    const limit = Math.max(1, Math.min(filter.limit ?? 200, 1000));
+    // 取最近 limit 条后按时间升序返回，便于直接渲染成一条时间线
+    const rows = this.db.prepare(`
+      SELECT * FROM spans
+      ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY start DESC
+      LIMIT ?
+    `).all(...params, limit) as any[];
+    return rows.reverse().map(row => ({
+      traceId: row.trace_id,
+      spanId: row.span_id,
+      parentSpanId: row.parent_span_id ?? undefined,
+      taskId: row.task_id ?? undefined,
+      sessionId: row.session_id ?? undefined,
+      name: row.name,
+      start: row.start,
+      end: row.end ?? undefined,
+      durationMs: row.duration_ms ?? undefined,
+      status: row.status ?? undefined,
+      attrs: row.attrs_json ? JSON.parse(row.attrs_json) : undefined,
+    }));
+  }
+
   async deleteTasksBySession(sessionId: string): Promise<void> {
     // 只清理任务 transcript 的锚点；会话级锚点（task_id IS NULL）保留
     this.db.prepare(`
@@ -2276,6 +2354,8 @@ export class SQLiteTaskStore implements TaskStore {
            OR root_id IN (SELECT root_id FROM tasks WHERE session_id = ?)
       )
     `).run(sessionId, sessionId);
+    // spans 不设外键，按会话显式清理（含该会话下所有任务的 span）
+    this.db.prepare('DELETE FROM spans WHERE session_id = ?').run(sessionId);
     // task_processes 用显式删除兜底：SQLite 的 FK 级联依赖 PRAGMA foreign_keys，
     // 不能假设连接一定打开了它。
     const rows = this.db.prepare(`

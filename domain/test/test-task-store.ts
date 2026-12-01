@@ -135,6 +135,43 @@ async function exerciseStore(
   assert(exhaustedRecord?.status === 'failed',
     `${name}: exhausted lease is marked failed`);
 
+  // P3：span 落库与按 trace / task 查询
+  const now = Date.now();
+  await store.saveSpan({
+    traceId: 'trace-store',
+    spanId: 'span-1',
+    taskId: task.id,
+    sessionId,
+    name: 'tool.call',
+    start: now - 10,
+    end: now,
+    durationMs: 10,
+    status: 'ok',
+    attrs: { tool: 'bash' },
+  });
+  await store.saveSpan({
+    traceId: 'trace-store',
+    spanId: 'span-2',
+    parentSpanId: 'span-1',
+    taskId: task.id,
+    sessionId,
+    name: 'llm.call',
+    start: now - 5,
+    end: now,
+    durationMs: 5,
+    status: 'error',
+  });
+  const spans = await store.listSpans({ traceId: 'trace-store' });
+  assert(spans.length === 2, `${name}: spans are persisted by trace`);
+  assert(spans[0].spanId === 'span-1' && spans[1].parentSpanId === 'span-1',
+    `${name}: spans keep parent link and are ordered by start`);
+  assert(spans[1].attrs === undefined && spans[0].attrs?.tool === 'bash',
+    `${name}: span attrs survive the round-trip`);
+  assert((await store.listSpans({ taskId: task.id })).length === 2,
+    `${name}: spans are queryable by task`);
+  assert((await store.listSpans({ traceId: 'unknown-trace' })).length === 0,
+    `${name}: unknown trace returns no spans`);
+
   const cascade = makeTask(sessionId);
   await store.createTask(cascade);
   const childSessionId = `${name}-child-session`;
@@ -153,6 +190,8 @@ async function exerciseStore(
     `${name}: deleting a session deletes child tasks from the same tree`);
   assert(!(await storage.listSessions()).some(session => session.id === childSessionId),
     `${name}: deleting a session deletes child sessions from the same tree`);
+  assert((await store.listSpans({ traceId: 'trace-store' })).length === 0,
+    `${name}: deleting a session deletes its spans`);
 }
 
 async function main(): Promise<void> {

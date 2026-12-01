@@ -33,8 +33,12 @@ import type {
   WorkerRegistration,
 } from './workers';
 import { isWorkerAlive } from './workers';
+import type { SpanRecord } from '../runtime/trace';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
+
+/** 内存 span 上界：超出后丢弃最旧的 */
+const MEMORY_SPAN_LIMIT = 20_000;
 
 const CLAIMABLE: ReadonlySet<TaskStatus> = new Set([
   'queued',
@@ -63,6 +67,7 @@ export class MemoryTaskStore implements TaskStore {
   private approvals = new Map<string, TaskApprovalRecord>();
   private wakeups = new Map<string, TaskWakeupRecord>();
   private workers = new Map<string, WorkerRecord>();
+  private spans: SpanRecord[] = [];
   private nextSeq = 1;
 
   async createTask(task: TaskRecord): Promise<void> {
@@ -1374,6 +1379,24 @@ export class MemoryTaskStore implements TaskStore {
       .map(clone);
   }
 
+  async saveSpan(span: SpanRecord): Promise<void> {
+    this.spans.push(clone(span));
+    // 内存实现同样要有上界，否则长时间运行的进程会一直涨
+    if (this.spans.length > MEMORY_SPAN_LIMIT) {
+      this.spans.splice(0, this.spans.length - MEMORY_SPAN_LIMIT);
+    }
+  }
+
+  async listSpans(filter: { traceId?: string; taskId?: string; limit?: number } = {}): Promise<SpanRecord[]> {
+    const limit = Math.max(1, filter.limit ?? 200);
+    return this.spans
+      .filter(span => !filter.traceId || span.traceId === filter.traceId)
+      .filter(span => !filter.taskId || span.taskId === filter.taskId)
+      .sort((a, b) => a.start - b.start)
+      .slice(-limit)
+      .map(clone);
+  }
+
   async deleteTasksBySession(sessionId: string): Promise<void> {
     const rootIds = new Set(
       [...this.tasks.values()]
@@ -1401,6 +1424,7 @@ export class MemoryTaskStore implements TaskStore {
         }
       }
     }
+    this.spans = this.spans.filter(span => span.sessionId !== sessionId);
   }
 
   clear(): void {
@@ -1411,6 +1435,7 @@ export class MemoryTaskStore implements TaskStore {
     this.processes.clear();
     this.approvals.clear();
     this.wakeups.clear();
+    this.spans = [];
     this.nextSeq = 1;
   }
 }

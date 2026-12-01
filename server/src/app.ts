@@ -10,17 +10,19 @@
  */
 
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { cors } from 'hono/cors';
 import { stream } from 'hono/streaming';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SessionStorage } from '@plain-agent/domain';
-import { hasPendingInteraction } from '@plain-agent/domain';
+import { hasPendingInteraction, metrics, parseTraceparent } from '@plain-agent/domain';
 import { AgentManager, TERMINAL_EVENTS } from './manager';
 import type { StreamFrame, TaskFrame } from './manager';
 import { createTokenGuard } from './auth';
 import { SettingsStore } from './settings';
+import { errorFields, log } from './logger';
 
 export interface AppInfo {
   model: string;
@@ -76,6 +78,13 @@ export function buildApp(deps: AppDeps): Hono {
     return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 128) : null;
   };
 
+  /**
+   * 上游 trace 注入：只认 W3C traceparent。
+   * 无效或缺失时返回 undefined，由 Runtime 为这次提交生成新 trace。
+   */
+  const inboundTraceId = (c: Context): string | undefined =>
+    parseTraceparent(c.req.header('traceparent'))?.traceId;
+
   app.use('/*', cors());
 
   // 远程鉴权：token 为空时不挂（只有绑 loopback 才有这种用法）
@@ -102,6 +111,24 @@ export function buildApp(deps: AppDeps): Hono {
   app.get('/api/config', (c) =>
     c.json({ model: info.model, baseUrl: info.baseUrl, tools: info.toolCount, project: info.project }),
   );
+
+  /**
+   * Prometheus 抓取端点。
+   * 计数在 core（LLM/工具）里累加，队列/池这类瞬时值在抓取时计算：
+   * 它们本质上是从存储里读出来的状态，单独维护一份内存副本只会不一致。
+   */
+  app.get('/metrics', async (c) => {
+    const counts = await manager.taskCounts();
+    metrics.set('queue_depth', '排队等待执行的任务数', counts.queued);
+    metrics.set('tasks_running', '正在执行的任务数', counts.running);
+    metrics.set('tasks_waiting', '等待外部事件（审批/进程/子任务）的任务数', counts.waiting);
+    metrics.set('sessions_running', '正在运行任务的会话数', manager.runningSessions().length);
+    metrics.set('worker_slots', '本进程调度池槽位上限', manager.workerSlots);
+    metrics.set('worker_active', '本进程调度池已占用槽位', manager.workerActive);
+    return c.text(metrics.render(), 200, {
+      'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
+    });
+  });
 
   // ---- 会话管理 ----
 
@@ -166,10 +193,11 @@ export function buildApp(deps: AppDeps): Hono {
       return c.json({ error: 'Missing or invalid task' }, 400);
     }
 
-    const { startSeq } = manager.run(sessionId, body.task.trim());
+    const { startSeq, traceId } = manager.run(sessionId, body.task.trim(), inboundTraceId(c));
 
     return stream(c, async (s) => {
       for (const [k, v] of Object.entries(SSE_HEADERS)) c.header(k, v);
+      c.header('X-Trace-Id', traceId);
       let closed = false;
       // 回调必须等到流真正结束：Hono 在回调 resolve 后就关流，
       // 而任务执行是异步的，提前返回会把后续帧全部丢掉。
@@ -275,9 +303,13 @@ export function buildApp(deps: AppDeps): Hono {
       );
     }
 
-    const { status, startSeq } = manager.run(sessionId, body.task.trim());
+    const { status, startSeq, traceId } = manager.run(
+      sessionId,
+      body.task.trim(),
+      inboundTraceId(c),
+    );
     if (cid) recentCids.set(cid, Date.now());
-    return c.json({ status, startSeq });
+    return c.json({ status, startSeq, traceId });
   });
 
   app.get('/api/sessions/:sessionId/queue', (c) => {
@@ -351,6 +383,12 @@ export function buildApp(deps: AppDeps): Hono {
     return detail ? c.json(detail) : c.json({ error: 'Task not found' }, 404);
   });
 
+  // 任务的 span 时间线（P3 trace）：定位失败到具体 LLM 调用 / 工具 / 轮次
+  app.get('/api/tasks/:taskId/spans', async (c) => {
+    const spans = await manager.listSpans(c.req.param('taskId'));
+    return c.json({ spans });
+  });
+
   app.post('/api/tasks/:taskId/cancel', async (c) => {
     const ok = await manager.cancelTask(c.req.param('taskId'));
     return c.json({ ok });
@@ -400,7 +438,7 @@ export function buildApp(deps: AppDeps): Hono {
 
   app.notFound((c) => c.json({ error: 'Not Found' }, 404));
   app.onError((err, c) => {
-    console.error('Server error:', err);
+    log('error', 'http handler failed', { path: c.req.path, method: c.req.method, ...errorFields(err) });
     return c.json({ error: 'Internal Server Error', message: err.message }, 500);
   });
 

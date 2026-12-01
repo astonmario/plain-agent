@@ -107,8 +107,18 @@ export {
 } from './prompt-context';
 export type { EnvironmentSnapshot, BuildPromptOptions } from './prompt-context';
 export { SubagentRuntime, getSubagentTools } from './subagent';
-export { createRuntime, stampEvent, RuntimeHost } from './runtime';
+export { createRuntime, stampEvent, RuntimeHost, MetricsRegistry, metrics } from './runtime';
 export type { AgentRuntime, RuntimeSubmitOptions, EventMetaState } from './runtime';
+export type { MetricLabels, MetricType } from './runtime';
+export {
+  Span,
+  Tracer,
+  formatTraceparent,
+  newSpanId,
+  newTraceId,
+  parseTraceparent,
+} from './runtime';
+export type { SpanRecord, SpanSink, SpanStatus, TracerOptions } from './runtime';
 export type { RuntimeHostOptions, RuntimeEvent, StreamFrame } from './runtime';
 export { PathGuard, PathViolationError } from './tools/path-guard';
 export type { PathPolicy } from './tools/path-guard';

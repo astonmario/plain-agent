@@ -46,6 +46,8 @@ import { isVerificationRequired } from './tasks/verification';
 import type { TaskVerificationPolicy } from './tasks/verification';
 import type { AgentRuntime } from './runtime/types';
 import { stampEvent } from './runtime/event-meta';
+import { Tracer } from './runtime/trace';
+import type { SpanStatus } from './runtime/trace';
 import { PathGuard } from './tools/path-guard';
 import { createSandboxExecutor, sandboxPolicyFor, toPathPolicy } from './executor';
 import type { Executor, SandboxPolicy } from './executor';
@@ -82,6 +84,11 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
   /** 一次 Runtime 提交的追踪 ID，所有事件共享 */
   readonly traceId: string;
   private eventSeq = 0;
+  /**
+   * 任务级 traceId 覆盖：一次 HTTP 提交的 traceparent 只应影响这一次提交，
+   * 而不是整个会话。turn 结束后移除，回落到 Runtime 级别 traceId。
+   */
+  private readonly taskTraceIds = new Map<string, string>();
   /** 工作区根：字符串或动态取值函数（会话切换后可变化） */
   private readonly workspaceRootOption?: string | (() => string);
   // 任务控制器映射：taskId -> AbortController
@@ -271,31 +278,61 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
   async runTurn(
     taskId: string,
     prompt: string,
-    options: { maxIterations?: number } = {},
+    options: { maxIterations?: number; traceId?: string } = {},
   ): Promise<AgentTurnResult> {
     if (this.taskControllers.has(taskId)) {
       return { status: 'failed', reason: `Task ${taskId} is already running` };
     }
-    const context = await this.loadTaskContext(taskId);
-    const task = await this.getTaskStore()?.getTask(taskId);
-    const appendTaskPrompt = prompt.length > 0 &&
-      !context.messages.some(message => message.role === 'user');
-    const maxIterations = options.maxIterations ??
-      Math.min(this.config.maxIterations ?? 150, 10);
+    return this.withTaskTrace(taskId, options.traceId, async () => {
+      const context = await this.loadTaskContext(taskId);
+      const task = await this.getTaskStore()?.getTask(taskId);
+      const appendTaskPrompt = prompt.length > 0 &&
+        !context.messages.some(message => message.role === 'user');
+      const maxIterations = options.maxIterations ??
+        Math.min(this.config.maxIterations ?? 150, 10);
 
-    this.emitTaskStarted(taskId, task?.prompt ?? prompt);
-    return this.executeTaskTurn(context, task ?? null, prompt, {
-      appendTaskPrompt,
-      startIteration: context.iteration,
-      maxIterations,
-      pauseOnBudget: true,
+      this.emitTaskStarted(taskId, task?.prompt ?? prompt);
+      return this.executeTaskTurn(context, task ?? null, prompt, {
+        appendTaskPrompt,
+        startIteration: context.iteration,
+        maxIterations,
+        pauseOnBudget: true,
+      });
     });
+  }
+
+  /**
+   * 绑定本轮 turn 的 traceId 并在结束后恢复。
+   * 优先级：上游传入（traceparent）> 同一任务上一次的 trace > Runtime 级 traceId。
+   */
+  private async withTaskTrace<T>(
+    taskId: string,
+    traceId: string | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.taskTraceIds.get(taskId);
+    const effective = traceId ?? previous ?? this.traceId;
+    this.taskTraceIds.set(taskId, effective);
+    try {
+      return await run();
+    } finally {
+      if (previous === undefined) this.taskTraceIds.delete(taskId);
+      else this.taskTraceIds.set(taskId, previous);
+    }
   }
 
   /**
    * Resume a task from its latest stable checkpoint.
    */
   async resume(
+    taskId: string,
+    checkpointId?: string,
+    options: { traceId?: string } = {},
+  ): Promise<AgentTurnResult> {
+    return this.withTaskTrace(taskId, options.traceId, () => this.resumeTurn(taskId, checkpointId));
+  }
+
+  private async resumeTurn(
     taskId: string,
     checkpointId?: string,
   ): Promise<AgentTurnResult> {
@@ -451,6 +488,9 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
     const pathGuard = this.createPathGuard(sandbox);
     const executor = await this.resolveExecutor(sandbox);
+    const tracer = this.createTracer(id, this.traceId);
+    const turnSpan = tracer.startSpan('agent.turn', { mode: 'interactive' });
+    let spanStatus: SpanStatus = 'ok';
     const ctx: ToolContext = {
       signal: abortController.signal, // 用于取消任务执行
       sessionId: this.sessionId,
@@ -471,6 +511,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       sandbox, // P1：执行边界（cwd / env / 网络）
       executor, // P1：命令统一走执行器
       postEdit: this.config.postEdit,
+      tracer, // P3：LLM / 工具 span 挂到本轮 trace
     };
 
     // 发射任务开始事件
@@ -583,6 +624,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       return result.result;
     } catch (error) {
       // 处理错误
+      spanStatus = 'error';
       const serializedError = this.serializeError(error);
       this.emitEvent({
         type: 'error',
@@ -591,6 +633,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       });
       throw error;
     } finally {
+      turnSpan.end({ status: spanStatus });
       // 清理该任务的控制器（无论成功、失败还是取消）
       this.taskControllers.delete(id);
     }
@@ -885,6 +928,16 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
     const pathGuard = this.createPathGuard(sandbox);
     const executor = await this.resolveExecutor(sandbox);
+    const tracer = this.createTracer(
+      context.taskId,
+      this.taskTraceIds.get(context.taskId) ?? this.traceId,
+    );
+    const turnSpan = tracer.startSpan('agent.turn', {
+      mode: 'task',
+      resume: options.isResume === true,
+      iteration: context.iteration,
+    });
+    let spanStatus: SpanStatus = 'ok';
     const ctx: ToolContext = {
       signal: abortController.signal,
       sessionId: this.sessionId,
@@ -904,6 +957,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       sandbox,
       executor,
       postEdit: this.config.postEdit,
+      tracer,
     };
     const taskStore = this.getTaskStore();
     try {
@@ -1060,9 +1114,11 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       }
       return { status: 'failed', reason: result.result };
     } catch (error) {
+      spanStatus = 'error';
       // P3-C：工具在等用户审批，这不是失败，也不是可自动重试的错误。
       // after_llm checkpoint 已经落库（含 pendingToolCalls），恢复时复用同一个 callId。
       if (isApprovalRequiredError(error)) {
+        spanStatus = 'ok';
         await taskStore?.appendEvent(context.taskId, 'turn-waiting-user', {
           approvalId: error.approvalId,
           tool: error.tool,
@@ -1078,6 +1134,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
         };
       }
       if (isChildWaitRequiredError(error)) {
+        spanStatus = 'ok';
         await taskStore?.appendEvent(context.taskId, 'turn-waiting-child', {
           childIds: error.childIds,
           attempt: task?.attempt ?? 0,
@@ -1094,6 +1151,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       await taskStore?.appendEvent(context.taskId, 'turn-failed', serialized);
       return { status: 'failed', error: serialized };
     } finally {
+      turnSpan.end({ status: spanStatus });
       this.taskControllers.delete(context.taskId);
     }
   }
@@ -1310,8 +1368,10 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
    * - 外部通过 agent.on('event', handler) 监听
    */
   private emitEvent(event: AgentEvent): void {
-    // 补齐 traceId / seq（taskId 由 emitForTask 负责）
-    const meta = { traceId: this.traceId, seq: this.eventSeq };
+    // 补齐 traceId / seq（taskId 由 emitForTask 负责）。
+    // 任务级 trace 优先：HTTP 入口的 traceparent 只作用于那一次提交。
+    const taskTrace = event.taskId ? this.taskTraceIds.get(event.taskId) : undefined;
+    const meta = { traceId: taskTrace ?? this.traceId, seq: this.eventSeq };
     const stamped = stampEvent(event, meta, event.taskId);
     this.eventSeq = meta.seq;
 
@@ -1324,6 +1384,17 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
 
     // 发射事件
     this.emit('event', stamped);
+  }
+
+  /** 每轮一个 tracer：traceId + 落库出口（有 TaskStore 时写 spans 表） */
+  private createTracer(taskId: string, traceId: string): Tracer {
+    const store = this.getTaskStore();
+    return new Tracer({
+      traceId,
+      taskId,
+      sessionId: this.sessionId,
+      sink: store ? { saveSpan: (span) => store.saveSpan(span) } : undefined,
+    });
   }
 
   /** 当前工作区根（支持函数形式动态取值） */

@@ -4,6 +4,8 @@
  */
 
 import { streamLLM, ToolCallAccumulator } from './llm';
+import { metrics } from './runtime/metrics';
+import type { Span } from './runtime/trace';
 import type {
   ChatMessage,
   LLMConfig,
@@ -140,6 +142,8 @@ export async function agentLoop(
     let responseContent = '';
     let responseToolCalls: ToolCall[] | undefined;
     let resumedToolBatch = false;
+    /** 本轮 LLM 调用的 span；tracer 缺省时为 undefined */
+    let llmSpan: Span | undefined;
     if (i === 0 && options.resumeToolCalls && options.resumeToolCalls.length > 0) {
       // after_llm checkpoint 已保存模型响应；直接执行原工具批次，避免再次请求模型生成不同调用。
       responseToolCalls = options.resumeToolCalls;
@@ -148,6 +152,11 @@ export async function agentLoop(
       try {
         // 流式调用 LLM，边接收边发射文本增量
         const accumulator = new ToolCallAccumulator();
+        llmSpan = ctx.tracer?.startSpan('llm.call', {
+          model: llmConfig.model,
+          iteration,
+          messages: messages.length,
+        });
         for await (const chunk of streamLLM(llmConfig, messages, toolSchemas, ctx.signal)) {
           if (chunk.text) {
             responseContent += chunk.text;
@@ -165,7 +174,11 @@ export async function agentLoop(
         if (toolCalls.length > 0) {
           responseToolCalls = toolCalls as ToolCall[];
         }
+        llmSpan?.end({ status: 'ok', attrs: { toolCalls: toolCalls.length } });
       } catch (error) {
+        llmSpan?.end({
+          status: error instanceof Error && error.name === 'AbortError' ? 'cancelled' : 'error',
+        });
         // LLM 调用失败
         if (error instanceof Error && error.name === 'AbortError') {
           ctx.emitEvent({
@@ -318,14 +331,27 @@ async function executeToolCall(
 ): Promise<string> {
   const startTime = Date.now();
   const callId = call.id;
+  // 工具 span 在参数解析前就开：权限拒绝、工具缺失同样值得留痕
+  const span = ctx.tracer?.startSpan('tool.call', {
+    tool: call.function.name,
+    callId,
+  });
 
-  const emitResult = (tool: string, result: string): string => {
+  /** 工具结局：ok / error（工具异常或参数错误）/ denied（权限拒绝）/ cancelled（中断） */
+  const emitResult = (tool: string, result: string, status = 'ok'): string => {
+    span?.end({
+      status: status === 'cancelled' ? 'cancelled' : status === 'ok' ? 'ok' : 'error',
+      attrs: { outcome: status },
+    });
+    metrics.inc('tool_calls_total', '工具调用次数', { tool, status });
+    metrics.observe('tool_duration_ms', '工具执行耗时', Date.now() - startTime, { tool });
     ctx.emitEvent({
       type: 'tool_result',
       tool,
       result: result.slice(0, 500), // 截断过长的结果
       duration: Date.now() - startTime,
       callId,
+      spanId: span?.id,
       timestamp: Date.now(),
     });
     return result;
@@ -335,7 +361,7 @@ async function executeToolCall(
   const tool = tools.find(t => t.name === call.function.name);
 
   if (!tool) {
-    return emitResult(call.function.name, `工具未找到: ${call.function.name}`);
+    return emitResult(call.function.name, `工具未找到: ${call.function.name}`, 'error');
   }
 
   // 解析参数
@@ -343,20 +369,20 @@ async function executeToolCall(
   try {
     args = JSON.parse(call.function.arguments);
   } catch (error) {
-    return emitResult(tool.name, `参数解析失败: ${call.function.arguments}`);
+    return emitResult(tool.name, `参数解析失败: ${call.function.arguments}`, 'error');
   }
 
   // 权限检查
   if (ctx.permissionCheck) {
     const allowed = await ctx.permissionCheck(tool, args, call.id);
     if (!allowed) {
-      return emitResult(tool.name, `[权限拒绝] 工具 ${tool.name} 需要用户授权`);
+      return emitResult(tool.name, `[权限拒绝] 工具 ${tool.name} 需要用户授权`, 'denied');
     }
   }
 
   // 执行前再次检查取消状态
   if (ctx.signal.aborted) {
-    return emitResult(tool.name, CANCELLED_RESULT);
+    return emitResult(tool.name, CANCELLED_RESULT, 'cancelled');
   }
 
   // 发射工具开始事件
@@ -365,6 +391,7 @@ async function executeToolCall(
     tool: tool.name,
     args,
     callId,
+    spanId: span?.id,
     timestamp: Date.now(),
   });
   await options.onToolCallStart?.(call, tool.name, args);
@@ -382,6 +409,6 @@ async function executeToolCall(
       ? `工具执行失败: ${error.message}`
       : `工具执行失败: ${String(error)}`;
     await options.onToolCallComplete?.(call, tool.name, errorMsg);
-    return emitResult(tool.name, errorMsg);
+    return emitResult(tool.name, errorMsg, 'error');
   }
 }

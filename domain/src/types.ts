@@ -206,6 +206,12 @@ export interface ToolContext {
   executor?: import('./executor/types').Executor;
   /** 子 Agent 运行时（SubagentRuntime）；undefined = 子 Agent 不可用 */
   subagentRuntime?: any;
+  /**
+   * 本轮 trace 记录器（P3）。
+   * 存在时 LLM / 工具执行会各自产出 span，并挂到本轮 trace 下；
+   * 不存在则退化为只有事件上的 traceId，没有 span 时间线。
+   */
+  tracer?: import('./runtime/trace').Tracer;
 }
 
 // ============ 存储接口（依赖倒置）============

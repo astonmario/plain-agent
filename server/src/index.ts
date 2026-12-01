@@ -24,6 +24,7 @@ import { homedir, networkInterfaces } from 'os';
 import { fileURLToPath } from 'url';
 import { AgentManager } from './manager';
 import { buildApp } from './app';
+import { errorFields, log } from './logger';
 
 /** 命中的 .env 所在目录，用于解析 WORKSPACE 这类相对路径 */
 let envDir: string | null = null;
@@ -181,8 +182,36 @@ const port = portArg ? Number(portArg.split('=')[1]) : Number(process.env.PORT) 
 void manager.recoverTasks()
   .then(() => manager.startWorkerPool())
   .catch((error) => {
-    console.error('Failed to recover persisted tasks:', error);
+    log('error', 'failed to recover persisted tasks', errorFields(error));
   });
+
+/**
+ * 值得落结构化日志的事件：任务边界、错误与审计类事件。
+ * tool_start / text_delta / iteration 太吵，用量改由指标承担。
+ */
+const LOGGED_EVENTS = new Set([
+  'task-start',
+  'task-end',
+  'stopped',
+  'verification',
+  'sandbox-denied',
+  'subagent-completed',
+]);
+
+manager.observeEvents(({ sessionId, event }) => {
+  const base = {
+    session_id: sessionId,
+    trace_id: event.traceId,
+    task_id: event.taskId,
+    kind: event.type,
+  };
+  if (event.type === 'error') {
+    log('error', 'agent error', { ...base, error: event.error.message, error_name: event.error.name });
+    return;
+  }
+  if (!LOGGED_EVENTS.has(event.type)) return;
+  log('info', `agent ${event.type}`, base);
+});
 
 /** 列出可用的局域网地址，手机填其中一个 */
 function lanAddresses(): string[] {
@@ -211,6 +240,7 @@ console.log(`📁 工作区: ${info.project}`);
 console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`);
 console.log(`📖 主要端点:`);
 console.log(`  GET  /health                              - 健康检查`);
+console.log(`  GET  /metrics                             - Prometheus 指标`);
 console.log(`  GET  /                                    - 手机端页面`);
 console.log(`  GET  /api/sessions                        - 会话列表`);
 console.log(`  POST /api/sessions/:id/attach             - 实例化会话并取事件水位`);
@@ -222,6 +252,7 @@ console.log(`  POST /api/sessions/:id/compact            - 手动压缩历史`);
 console.log(`  GET  /api/running                         - 运行中会话`);
 console.log(`  GET  /api/tasks?limit=N                   - 长任务列表`);
 console.log(`  GET  /api/tasks/:taskId                   - 任务详情（事件/进程/验证/审批）`);
+console.log(`  GET  /api/tasks/:taskId/spans             - 任务 span 时间线（trace）`);
 console.log(`  GET  /api/tasks/approvals                 - 待决策审批`);
 console.log(`  POST /api/approvals/:id/decision          - 审批决策（allowed/denied + answer）`);
 console.log(`  POST /api/tasks/:taskId/cancel|resume     - 取消 / 恢复任务`);
@@ -232,3 +263,14 @@ if (isLoopback) {
 console.log(`\n按 Ctrl+C 停止服务器\n`);
 
 serve({ fetch: app.fetch, port, hostname });
+
+// 启动事实落一行结构化日志：容器里排障时先看它，再对比 /metrics
+log('info', 'server listening', {
+  port,
+  host: hostname,
+  model: info.model,
+  workspace: info.project,
+  persisted: info.persisted,
+  worker_slots: Number(process.env.WORKER_POOL_SLOTS) || 0,
+  auth: remoteToken ? 'token' : 'none',
+});

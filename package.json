@@ -29,6 +29,7 @@
     "test:tasks": "pnpm --filter @plain-agent/domain test:tasks",
     "test:process": "pnpm --filter @plain-agent/domain test:process",
     "test:executor": "pnpm --filter @plain-agent/domain test:executor",
+    "test:contract": "pnpm --filter @plain-agent/domain test:contract",
     "test:cli-task": "pnpm --filter @plain-agent/cli test:task",
     "test:subagent:e2e": "pnpm --filter @plain-agent/domain test:subagent:e2e"
   },

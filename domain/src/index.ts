@@ -113,17 +113,28 @@ export type { RuntimeHostOptions, RuntimeEvent, StreamFrame } from './runtime';
 export { PathGuard, PathViolationError } from './tools/path-guard';
 export type { PathPolicy } from './tools/path-guard';
 export {
+  CONTAINER_WORKDIR,
+  ContainerExecutor,
+  DEFAULT_CONTAINER_IMAGE,
   LocalProcessExecutor,
   OSResourceMonitor,
   SandboxViolationError,
+  buildContainerArgs,
   buildSandboxEnv,
+  createSandboxExecutor,
+  detectContainerRuntime,
   hostOf,
   isNetworkAllowed,
   networkDenialMessage,
+  resolveSandboxCwd,
   sandboxPolicyFor,
   summarizeTree,
+  withinRoots,
 } from './executor';
 export type {
+  ContainerExecutorOptions,
+  ContainerRuntime,
+  CreateExecutorOptions,
   ExecRequest,
   ExecResult,
   Executor,

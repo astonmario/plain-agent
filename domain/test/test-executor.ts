@@ -7,9 +7,12 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  ContainerExecutor,
   LocalProcessExecutor,
   SandboxViolationError,
+  buildContainerArgs,
   buildSandboxEnv,
+  createSandboxExecutor,
   isNetworkAllowed,
   sandboxPolicyFor,
   summarizeTree,
@@ -149,6 +152,61 @@ function ctxOf(policy: ReturnType<typeof sandboxPolicyFor>): ToolContext {
     1,
   );
   check('进程树汇总只算子树', tree?.processes === 2 && tree?.memoryMb === 3, JSON.stringify(tree));
+
+  // ---- 容器执行器 ----
+  console.log('\n[容器执行器]');
+  const containerPolicy = {
+    ...standard,
+    network: 'allowlist' as const,
+    networkAllowlist: ['example.com'],
+    limits: { cpuMs: 600_000, memoryMb: 512, processes: 64 },
+  };
+  const subdir = join(workspace, 'pkg');
+  const containerArgs = buildContainerArgs(
+    containerPolicy,
+    { runtime: 'docker', image: 'node:22-bookworm-slim' },
+    { command: 'echo hi', env: { FOO: 'bar' } },
+    subdir,
+  );
+  check('挂载工作区到 /workspace', containerArgs.includes(`${workspace}:/workspace`), containerArgs.join(' '));
+  check(
+    'cwd 转为容器内相对路径',
+    containerArgs[containerArgs.indexOf('--workdir') + 1] === '/workspace/pkg',
+    String(containerArgs[containerArgs.indexOf('--workdir') + 1]),
+  );
+  check('allowlist 模式下容器断网', containerArgs[containerArgs.indexOf('--network') + 1] === 'none');
+  check('内存上限透传运行时', containerArgs[containerArgs.indexOf('--memory') + 1] === '512m');
+  check('进程上限透传运行时', containerArgs[containerArgs.indexOf('--pids-limit') + 1] === '64');
+  check(
+    '只透传显式环境变量',
+    containerArgs.includes('FOO=bar') && !containerArgs.some((arg) => arg.startsWith('PATH=')),
+    containerArgs.join(' '),
+  );
+  check('命令走 sh -lc', containerArgs.slice(-3).join(' ') === 'sh -lc echo hi');
+
+  const containerExecutor = new ContainerExecutor(containerPolicy, { runtime: 'docker', image: 'x' });
+  let containerRejected = false;
+  try {
+    await containerExecutor.run({ command: 'echo nope', cwd: outside });
+  } catch (error) {
+    containerRejected = error instanceof SandboxViolationError;
+  }
+  check('容器执行器拒绝越界 cwd', containerRejected);
+
+  const localFromFactory = await createSandboxExecutor(standard, { container: false });
+  check('默认工厂返回本地执行器', localFromFactory.kind === 'local-process', localFromFactory.kind);
+
+  const fallbackReasons: string[] = [];
+  const containerFromFactory = await createSandboxExecutor(standard, {
+    container: true,
+    onFallback: (reason) => fallbackReasons.push(reason),
+  });
+  const useContainer = containerFromFactory.kind.startsWith('container:');
+  check(
+    '容器开关生效或明确回退',
+    useContainer || (containerFromFactory.kind === 'local-process' && fallbackReasons.length === 1),
+    `${containerFromFactory.kind} / ${fallbackReasons.join(';')}`,
+  );
 
   // ---- bash 工具走执行器 ----
   console.log('\n[bash 工具]');

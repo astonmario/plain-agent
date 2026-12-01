@@ -48,7 +48,8 @@ import type { TaskVerificationPolicy } from './tasks/verification';
 import type { AgentRuntime } from './runtime/types';
 import { stampEvent } from './runtime/event-meta';
 import { PathGuard } from './tools/path-guard';
-import { LocalProcessExecutor, sandboxPolicyFor } from './executor';
+import { createSandboxExecutor, sandboxPolicyFor } from './executor';
+import type { Executor, SandboxPolicy } from './executor';
 import { listTouchedFiles, resetTouchedFiles } from './tools/file';
 import {
   discoverProjectChecks,
@@ -87,6 +88,8 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
   // 任务控制器映射：taskId -> AbortController
   // 用于多任务并发管理，每个任务有独立的取消控制
   private taskControllers = new Map<string, AbortController>();
+  /** P1：执行器缓存（key = 工作区 + 网络策略 + env 策略） */
+  private readonly executors = new Map<string, Promise<Executor>>();
 
   // 完整的消息历史（永不删除，用于追溯）
   // 第一条固定为 system prompt（压缩时会保留，见 history-manager）
@@ -448,7 +451,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     const pathGuard = this.createPathGuard(workspaceRoot);
     // P1：permissionMode -> SandboxPolicy，命令统一交给执行器
     const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
-    const executor = new LocalProcessExecutor(sandbox);
+    const executor = await this.resolveExecutor(sandbox);
     const ctx: ToolContext = {
       signal: abortController.signal, // 用于取消任务执行
       sessionId: this.sessionId,
@@ -882,7 +885,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     const workspaceRoot = this.currentWorkspaceRoot();
     const pathGuard = this.createPathGuard(workspaceRoot);
     const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
-    const executor = new LocalProcessExecutor(sandbox);
+    const executor = await this.resolveExecutor(sandbox);
     const ctx: ToolContext = {
       signal: abortController.signal,
       sessionId: this.sessionId,
@@ -1339,6 +1342,25 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
         writeRoots: [workspace],
       },
     );
+  }
+
+  /**
+   * 解析执行器（按工作区 + 策略缓存）
+   *
+   * 默认本地执行器；`PLAIN_AGENT_SANDBOX=container` 时尝试容器，
+   * 运行时不可用会回退本地并告警，不会让任务直接失败。
+   */
+  private resolveExecutor(policy: SandboxPolicy): Promise<Executor> {
+    const key = `${policy.workspaceRoot}|${policy.network}|${policy.env}`;
+    const cached = this.executors.get(key);
+    if (cached) return cached;
+
+    const created = createSandboxExecutor(policy, {
+      container: process.env.PLAIN_AGENT_SANDBOX === 'container',
+      onFallback: (reason) => console.warn(`[sandbox] ${reason}`),
+    });
+    this.executors.set(key, created);
+    return created;
   }
 
   /** 给指定任务发事件：统一补 taskId（task-start / task-end 自带） */

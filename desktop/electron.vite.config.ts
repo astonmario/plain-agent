@@ -59,6 +59,11 @@ export default defineConfig({
   // 渲染进程：React SPA
   renderer: {
     plugins: [react()],
+    server: {
+      // 端口被其他项目占用时，可通过 ELECTRON_RENDERER_PORT 指定
+      port: Number(process.env.ELECTRON_RENDERER_PORT || 5173),
+      strictPort: true,
+    },
     resolve: {
       alias: {
         '@renderer': resolve('src/renderer/src'),

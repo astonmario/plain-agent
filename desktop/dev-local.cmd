@@ -8,5 +8,9 @@ rem   3) clears ELECTRON_RUN_AS_NODE, which would make Electron run as plain Nod
 set "ELECTRON_RUN_AS_NODE="
 set "NO_SANDBOX=1"
 if not defined PLAIN_AGENT_USER_DATA set "PLAIN_AGENT_USER_DATA=%~dp0..\.dev-data"
+rem Pick a free renderer port when 5173 is occupied (e.g. another Vite project)
+if not defined ELECTRON_RENDERER_PORT (
+  for /f %%p in ('powershell -NoProfile -Command "$p=5173; while (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) { $p++ }; $p"') do set "ELECTRON_RENDERER_PORT=%%p"
+)
 cd /d "%~dp0"
 call pnpm dev

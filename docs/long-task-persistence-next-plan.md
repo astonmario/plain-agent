@@ -690,7 +690,11 @@ pnpm --filter @plain-agent/domain test:subagent  passed（33）
 
 - P3-C：审批与 `ask_question` 的 `waiting_user` 持久化；
 - P3-D：统一事件唤醒器（把当前轮询换成事件驱动，并覆盖 `child_completed` / `approval_*`）；
-- P3-E：Desktop 任务 UI、Server 任务 API、CLI `task` 子命令；
+- P3-E：Desktop 任务 UI、Server 任务 API。CLI 侧已落地
+  `task list/status/resume/cancel`，见 `docs/CLI-TASK-COMMANDS.md`；
 - P3-F：Cron / Heartbeat。
+
+`TaskOrchestrator.observeWaitingProcesses()` 是公开方法，Server/Desktop 后续接任务 API 时可以直接复用，
+不需要再复制一套等待判定。
 
 另外，`waiting_process` 目前只由「编排器 turn 结束」触发；如果模型在同一次 turn 里持续等待后台进程而不是结束 turn，仍会走原有的 `job_output` 轮询语义，这一层留给 P3-D 统一。

@@ -519,6 +519,11 @@ export class SubagentRuntime extends EventEmitter implements ISubagentRuntime {
       run.result = finalResult;
       run.resolveDone(finalResult);
 
+      // P3-D：子任务进入终态后登记 child_completed 唤醒（幂等键 = 子任务 id）。
+      if (['completed', 'failed', 'cancelled', 'blocked'].includes(finalResult.status)) {
+        await this.notifyParentOfChild(run.runId);
+      }
+
       if (finalResult.status === 'completed') {
         this.emitSubagentEvent(run.runId, 'completed', finalResult);
         this.emit('subagent-completed', { runId: run.runId, result: finalResult });
@@ -566,6 +571,33 @@ export class SubagentRuntime extends EventEmitter implements ISubagentRuntime {
     }
   }
 
+  /**
+   * 子任务结束后通知父任务：写入 child_completed 唤醒。
+   * 父任务可能正处于 waiting_child，编排器的 WakeupCoordinator 会消费它。
+   * 幂等键是子任务 id，重复完成不会重复唤醒。
+   */
+  private async notifyParentOfChild(childRunId: string): Promise<void> {
+    try {
+      const child = await this.config.taskStore.getTask(childRunId);
+      const parentId = child?.parentId;
+      if (!parentId) return;
+      const parent = await this.config.taskStore.getTask(parentId);
+      if (!parent) return;
+      await this.config.taskStore.createWakeup({
+        taskId: parent.id,
+        reason: 'child_completed',
+        sourceId: childRunId,
+        attempt: parent.attempt,
+      });
+      this.emit('child-completed', { childRunId, parentId: parent.id });
+    } catch (error) {
+      this.emit('wakeup-error', {
+        childRunId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private async markStoredTaskFailed(runId: string, message: string): Promise<void> {
     const claimed = await this.config.taskStore.claimTask(runId, `subagent-${runId}`);
     if (claimed) {
@@ -576,6 +608,7 @@ export class SubagentRuntime extends EventEmitter implements ISubagentRuntime {
         'failed',
         { error: message },
       );
+      await this.notifyParentOfChild(runId);
     }
   }
 

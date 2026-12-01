@@ -24,6 +24,7 @@ import { createHistoryLookupTool, createHistorySearchTool } from './tools/histor
 import { JobRegistry } from './tools/jobs';
 import { DurableProcessTracker } from './tasks/process-tracker';
 import { ApprovalRequiredError, isApprovalRequiredError } from './tasks/approvals';
+import { ChildWaitRequiredError, isChildWaitRequiredError } from './tasks/child-wait';
 import { DEFAULT_SYSTEM_PROMPT } from './prompt';
 import { renderPreferencesPrompt } from './session-preferences';
 import { discoverSkills, skillsCatalogPrompt } from './skills';
@@ -1027,6 +1028,19 @@ export class PlainAgent extends EventEmitter {
           checkpointId: context.checkpointId,
         };
       }
+      if (isChildWaitRequiredError(error)) {
+        await taskStore?.appendEvent(context.taskId, 'turn-waiting-child', {
+          childIds: error.childIds,
+          attempt: task?.attempt ?? 0,
+          checkpointId: context.checkpointId,
+        });
+        return {
+          status: 'waiting_child',
+          childIds: error.childIds,
+          reason: `waiting-for-children: ${error.childIds.length}`,
+          checkpointId: context.checkpointId,
+        };
+      }
       const serialized = this.serializeError(error);
       await taskStore?.appendEvent(context.taskId, 'turn-failed', serialized);
       return { status: 'failed', error: serialized };
@@ -1285,6 +1299,11 @@ export class PlainAgent extends EventEmitter {
       return this.handleQuestionApproval(tool, args, options);
     }
 
+    // wait_subagent：子任务还没跑完时，父任务停到 waiting_child，不再占着租约阻塞。
+    if (tool.name === 'wait_subagent') {
+      return this.handleChildWait(args, options);
+    }
+
     // trust 模式：全部允许
     if (mode === 'trust') {
       return true;
@@ -1319,6 +1338,34 @@ export class PlainAgent extends EventEmitter {
     }
 
     return true;
+  }
+
+  /**
+   * P3-D：wait_subagent 之前检查子任务是否还在跑。
+   *
+   * 还有 queued/running 的子任务：抛出 ChildWaitRequiredError，
+   * 由编排器把任务停到 waiting_child 并释放租约；子任务结束时
+   * SubagentRuntime 登记 child_completed 唤醒。
+   * 全部结束（或者没有持久任务）：返回 true，工具直接返回结果。
+   */
+  private async handleChildWait(
+    args: any,
+    options: { taskId?: string; callId?: string },
+  ): Promise<boolean> {
+    const store = this.getTaskStore();
+    if (!store || !options.taskId) return true;
+    const task = await store.getTask(options.taskId);
+    if (!task || (task.status !== 'running' && task.status !== 'verifying')) return true;
+
+    const runId = typeof args?.run_id === 'string' ? args.run_id : undefined;
+    const children = await store.listChildren(task.id);
+    const unfinished = children.filter(
+      child =>
+        (child.status === 'queued' || child.status === 'running') &&
+        (runId === undefined || child.id === runId),
+    );
+    if (unfinished.length === 0) return true;
+    throw new ChildWaitRequiredError(unfinished.map(child => child.id));
   }
 
   /**

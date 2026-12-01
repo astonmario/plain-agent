@@ -116,18 +116,20 @@ async function exerciseRecovery(kind: 'memory' | 'sqlite'): Promise<void> {
     assert((await taskStore.listChildren(waitingId)).length === 1,
       `${kind}: listChildren returns persisted child tasks`);
 
-    const deferred = await orchestrator.recover();
-    const blockedParent = await taskStore.getTask(waitingId);
-    const deferredEvents = await taskStore.listEvents(waitingId);
-    assert(deferred.blocked === 1, `${kind}: unsafe waiting parent is reported as blocked`);
-    assert(blockedParent?.status === 'blocked',
-      `${kind}: waiting parent enters explicit blocked state`);
-    assert(deferredEvents.some(event => event.type === 'task-recovery-deferred'),
-      `${kind}: recovery deferral is persisted`);
+    const recoveredWaiting = await orchestrator.recover();
+    const resumedParent = await taskStore.getTask(waitingId);
+    const resumedEvents = await taskStore.listEvents(waitingId);
+    // P3-D：子任务已经结束的 waiting_child 父任务不再 blocked，而是恢复执行。
+    assert(recoveredWaiting.failed === 0,
+      `${kind}: waiting parent recovery does not fail`);
+    assert(resumedParent?.status === 'completed',
+      `${kind}: waiting parent resumes after its child finished (got ${resumedParent?.status})`);
+    assert(resumedEvents.some(event => event.type === 'task-recovery-started'),
+      `${kind}: recovery start is persisted for the waiting parent`);
 
     const idempotent = await orchestrator.recover();
-    assert(idempotent.blocked === 0 && (await taskStore.getTask(waitingId))?.status === 'blocked',
-      `${kind}: blocked recovery is idempotent`);
+    assert(idempotent.blocked === 0 && (await taskStore.getTask(waitingId))?.status === 'completed',
+      `${kind}: completed parent recovery is idempotent`);
 
     const delayedId = randomUUID();
     await taskStore.createTask({

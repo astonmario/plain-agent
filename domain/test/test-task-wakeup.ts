@@ -15,12 +15,14 @@ import { randomUUID } from 'crypto';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { mkdtempSync } from 'fs';
+import { EventEmitter } from 'events';
 import {
   MemoryStorage,
   SQLiteStorage,
+  TaskOrchestrator,
   WakeupCoordinator,
 } from '../src';
-import type { SessionStorage, TaskStore } from '../src';
+import type { PlainAgent, SessionStorage, TaskStore } from '../src';
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -327,6 +329,136 @@ async function testOrchestratorIntegration(): Promise<void> {
   orchestrator.shutdown();
   h.storage.close?.();
 }
+async function seedChildTask(
+  h: Harness,
+  parentId: string,
+  status: 'running' | 'completed',
+): Promise<string> {
+  const now = Date.now();
+  const id = randomUUID();
+  await h.store.createTask({
+    id,
+    parentId,
+    rootId: parentId,
+    sessionId: h.sessionId,
+    prompt: 'child task',
+    status: 'queued',
+    attempt: 0,
+    maxAttempts: 2,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const claimed = await h.store.claimTask(id, 'worker-child');
+  assert(claimed?.attempt === 1, '子任务 claim 成功');
+  if (status === 'completed') {
+    await h.store.finishAttempt(id, 'worker-child', 1, 'completed', { output: 'child done' });
+  }
+  return id;
+}
+
+async function testChildParkAndWake(kind: 'memory' | 'sqlite'): Promise<void> {
+  console.log(`\n[${kind} waiting_child 释放租约，子任务结束才唤醒]`);
+  const h = makeHarness(kind);
+  const parentId = await seedTask(h, 'running');
+  const childId = await seedChildTask(h, parentId, 'running');
+
+  assert(await h.store.parkForChild(parentId, 'worker-seed', 1, [childId]), 'parkForChild 成功');
+  const parked = await h.store.getTask(parentId);
+  assert(parked?.status === 'waiting_child', `状态 waiting_child，实际 ${parked?.status}`);
+  assert(parked?.leaseOwner === undefined, '释放了租约');
+  assert(parked?.attempt === 1, 'attempt 不变');
+
+  assert(await h.store.wakeFromChild(parentId, 'worker-other') === null, '子任务还在跑时不唤醒');
+
+  await h.store.finishAttempt(childId, 'worker-child', 1, 'completed', { output: 'child done' });
+  const woken = await h.store.wakeFromChild(parentId, 'worker-other');
+  assert(woken?.status === 'running', `唤醒后 running，实际 ${woken?.status}`);
+  assert(woken?.attempt === 1, '唤醒不升 attempt');
+  h.storage.close?.();
+}
+
+async function testChildWakeup(kind: 'memory' | 'sqlite'): Promise<void> {
+  console.log(`\n[${kind} child_completed 唤醒等子任务结束]`);
+  const h = makeHarness(kind);
+  const parentId = await seedTask(h, 'running');
+  const childId = await seedChildTask(h, parentId, 'running');
+  await h.store.parkForChild(parentId, 'worker-seed', 1, [childId]);
+
+  await h.store.createWakeup({
+    taskId: parentId,
+    reason: 'child_completed',
+    sourceId: childId,
+    attempt: 1,
+  });
+  const first = await h.coordinator.drain();
+  assert(first.processed === 0, `子任务还在跑时不推进，processed=${first.processed}`);
+  assert(h.resumed.length === 0, '没有调用 resume');
+
+  await h.store.finishAttempt(childId, 'worker-child', 1, 'completed', { output: 'child done' });
+  const second = await h.coordinator.drain();
+  assert(second.processed === 1, `子任务结束后推进，processed=${second.processed}`);
+  assert(h.resumed[0] === parentId, 'resume 的是父任务');
+  h.storage.close?.();
+}
+
+async function testOrchestratorChildWait(): Promise<void> {
+  console.log('\n[编排器：waiting_child -> 子任务完成 -> 恢复完成]');
+  const h = makeHarness('memory');
+  const agent = new (class FakeAgent extends EventEmitter {
+    turns = 0;
+    async runTurn(): Promise<
+      { status: 'waiting_child'; childIds: string[]; reason: string } |
+      { status: 'completed'; output: string }
+    > {
+      this.turns += 1;
+      if (this.turns > 1) return { status: 'completed', output: 'parent done' };
+      return { status: 'waiting_child', childIds: [childIdRef.current], reason: 'waiting-for-children' };
+    }
+    async resume(): Promise<{ status: 'completed'; output: string }> {
+      this.turns += 1;
+      return { status: 'completed', output: 'parent done' };
+    }
+    stop(): void {}
+  })();
+  const childIdRef = { current: '' };
+
+  const orchestrator = new TaskOrchestrator({
+    taskStore: h.store,
+    sessionStorage: h.storage,
+    workerId: 'worker-orch',
+    workspaceRoot: scratch,
+    createAgent: () => agent as unknown as PlainAgent,
+  });
+
+  const parent = await orchestrator.createTask(h.sessionId, 'parent waiting for child');
+  childIdRef.current = await seedChildTask(h, parent.id, 'running');
+
+  const output = await orchestrator.run(h.sessionId, 'parent waiting for child', parent.id);
+  assert(output.includes('waiting_child'), `返回等待提示，实际 ${output}`);
+  const parked = await h.store.getTask(parent.id);
+  assert(parked?.status === 'waiting_child', `任务 waiting_child，实际 ${parked?.status}`);
+  assert(parked?.leaseOwner === undefined, '父任务释放了租约');
+
+  await h.store.finishAttempt(childIdRef.current, 'worker-child', 1, 'completed', {
+    output: 'child done',
+  });
+  await orchestrator.notifyWakeup({
+    taskId: parent.id,
+    reason: 'child_completed',
+    sourceId: childIdRef.current,
+    attempt: 1,
+  });
+  const drained = await orchestrator.drainWakeups();
+  assert(drained.processed === 1, `唤醒器推进一次，processed=${drained.processed}`);
+
+  const after = await h.store.getTask(parent.id);
+  assert(after?.status === 'completed', `父任务完成，实际 ${after?.status}`);
+  assert((agent.turns as number) === 2, '唤醒后继续执行了一次 turn');
+  assert(after?.attempt === 1, '唤醒不升 attempt');
+  orchestrator.shutdown();
+  h.storage.close?.();
+}
+
 async function main(): Promise<void> {
   try {
     for (const kind of ['memory', 'sqlite'] as const) {
@@ -335,8 +467,11 @@ async function main(): Promise<void> {
       await testProcessWakeup(kind);
       await testDroppedAndFailure(kind);
       await testClaimGuard(kind);
+      await testChildParkAndWake(kind);
+      await testChildWakeup(kind);
     }
     await testOrchestratorIntegration();
+    await testOrchestratorChildWait();
     console.log('\n✅ 全部 P3-D 唤醒器测试通过');
   } catch (err) {
     console.error('\n❌ 测试失败:', err);

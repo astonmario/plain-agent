@@ -94,6 +94,8 @@ export {
   describeApproval,
   WakeupCoordinator,
   wakeupPriority,
+  ChildWaitRequiredError,
+  isChildWaitRequiredError,
 } from './tasks';
 
 export type {

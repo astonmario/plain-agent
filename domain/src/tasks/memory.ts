@@ -972,6 +972,55 @@ export class MemoryTaskStore implements TaskStore {
     return clone(task);
   }
 
+  async parkForChild(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    childIds: string[],
+  ): Promise<boolean> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'running') return false;
+    if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
+    task.status = 'waiting_child';
+    task.leaseOwner = undefined;
+    task.leaseUntil = undefined;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'running',
+      to: 'waiting_child',
+    });
+    await this.appendEvent(taskId, 'task-waiting-child', { attempt, childIds });
+    return true;
+  }
+
+  async wakeFromChild(taskId: string, workerId: string): Promise<TaskRecord | null> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'waiting_child') return null;
+    if (task.leaseUntil !== undefined && task.leaseUntil > now) return null;
+    const unfinished = [...this.tasks.values()].some(
+      candidate =>
+        candidate.parentId === taskId &&
+        (candidate.status === 'queued' || candidate.status === 'running'),
+    );
+    if (unfinished) return null;
+    task.status = 'running';
+    task.leaseOwner = workerId;
+    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'waiting_child',
+      to: 'running',
+    });
+    await this.appendEvent(taskId, 'task-woken', {
+      attempt: task.attempt,
+      reason: 'child-completed',
+    });
+    return clone(task);
+  }
+
   async createApproval(request: TaskApprovalRequest): Promise<TaskApprovalRecord> {
     if (request.kind === 'permission' && request.callId) {
       const existing = await this.findApprovalForCall(

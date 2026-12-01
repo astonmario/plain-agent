@@ -95,6 +95,17 @@ export interface TaskStore {
    * 还有 pending 审批时返回 null。
    */
   wakeFromUser(taskId: string, workerId: string): Promise<TaskRecord | null>;
+  /**
+   * running -> waiting_child：还有子任务在跑，释放租约等 child_completed 唤醒。
+   */
+  parkForChild(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    childIds: string[],
+  ): Promise<boolean>;
+  /** waiting_child -> running：子任务都结束后接管租约；还有 queued/running 子任务时返回 null。 */
+  wakeFromChild(taskId: string, workerId: string): Promise<TaskRecord | null>;
   recoverExpiredTasks(now?: number): Promise<number>;
   /**
    * Tasks that can be resumed without an external wakeup.

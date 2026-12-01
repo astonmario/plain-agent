@@ -1,4 +1,4 @@
-/**
+﻿/**
  * SubagentRuntime 单元测试（不调用 LLM）
  *
  * 用假 Agent 替代 PlainAgent，确定性地验证：
@@ -134,6 +134,42 @@ async function testContextIsolation() {
   const stored = await storage.getTaskStore().getTask(runId);
   assert(stored?.status === 'completed', '子 Agent TaskRecord 在结束时持久化');
   assert(stored?.sessionId === runId, '子 Agent 使用独立持久化 session');
+}
+
+async function testChildCompletedWakeup() {
+  console.log('\n[11] 子任务完成登记 child_completed 唤醒');
+  const { runtime, storage } = makeRuntime();
+  const store = storage.getTaskStore();
+  const parentId = 'parent-wakeup';
+  await storage.createSession(parentId, 'parent');
+  await store.createTask({
+    id: parentId,
+    rootId: parentId,
+    sessionId: parentId,
+    prompt: 'parent waiting for child',
+    status: 'queued',
+    attempt: 0,
+    maxAttempts: 2,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+  const claimed = await store.claimTask(parentId, 'worker-parent');
+  assert(!!claimed, '父任务 claim 成功');
+
+  const { runId } = await runtime.spawn({ parentRunId: parentId, task: 'hello' });
+  await runtime.wait(runId);
+
+  const wakeups = await store.listWakeups(parentId);
+  const childWakeup = wakeups.find(w => w.reason === 'child_completed');
+  assert(!!childWakeup, '父任务登记了 child_completed 唤醒');
+  assert(childWakeup!.sourceId === runId, 'sourceId 是子任务 id');
+  assert(childWakeup!.attempt === 1, `绑定父任务 attempt，实际 ${childWakeup!.attempt}`);
+  assert(childWakeup!.status === 'pending', '唤醒处于 pending，等待编排器消费');
+
+  // 幂等：同一个子任务重复完成不会新增唤醒
+  const before = (await store.listWakeups(parentId)).length;
+  await runtime.wait(runId);
+  assert((await store.listWakeups(parentId)).length === before, '重复结束不重复登记');
 }
 
 async function testRestartAndWait() {
@@ -342,7 +378,7 @@ async function main() {
   const t0 = Date.now();
   const tests = [testSpawnWait, testContextIsolation, testToolWhitelist, testConcurrencyLimit,
     testDepthLimit, testFailure, testTimeout, testCancel, testLeaseRenewal, testRestartAndWait,
-    testPendingChildRecoveryAndSpawnDeduplication];
+    testPendingChildRecoveryAndSpawnDeduplication, testChildCompletedWakeup];
   for (const t of tests) {
     try {
       await t();

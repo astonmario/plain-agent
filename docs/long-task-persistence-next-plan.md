@@ -605,7 +605,7 @@ Lane E: Step 5（等待 Step 4）
 - [ ] 未知副作用结果默认进入 `blocked`；
 - [ ] pending approval 可跨重启恢复；
 - [ ] waiting 状态释放 lease，唤醒时重新 claim；
-- [ ] child/process/approval wakeup 幂等；
+- [x] child/process/approval wakeup 幂等；（2026-12-01 补 child_completed）
 - [ ] stale worker 无法覆盖新 attempt；
 - [ ] Desktop/CLI 仍保持现有交互式兼容；
 - [ ] SQLite/Memory、正常路径和崩溃恢复测试全部通过；
@@ -805,8 +805,9 @@ drain: claimWorker -> 判定
 1. **仍是「登记 + 轮询 drain」而不是纯推送**：事件发生时只做 enqueue，`WakeupCoordinator` 按
    `wakeupIntervalMs`（默认 1.5s）drain。真正的事件推送需要宿主（Desktop/Server）在进程内保持长连接，
    当前 CLI 每次命令都是短进程，轮询是唯一可靠形态。
-2. **`child_completed` / `lease_expired` 只有判定没有生产者**：子任务完成仍走 `SubagentRuntime` 自己的唤醒，
-   租约恢复仍走 `recoverExpiredTasks()`；两者都能被统一进唤醒器，但没有新的生产者在用，先不接线。
+2. **`child_completed` 已接线**（2026-12-01 补充）：`wait_subagent` 前拦截 → `waiting_child`，
+   子任务终态由 `SubagentRuntime` 登记唤醒；`lease_expired` 仍由 `recoverExpiredTasks()` 推进，
+   没有独立生产者（租约恢复本身就是触发源）。见 §14.5。
 3. **P3-B 的 5s 进程观察保留为安全网**：它与 `process_completed` 唤醒并存，`wakeProcessWait` 的
    `status='waiting_process'` guard 让两者不会重复推进。
 
@@ -818,6 +819,36 @@ domain test:wakeup                               passed（memory + sqlite，8 �
 domain test:approval / test:process / test:tasks  passed
 cli test:task                                    37/37
 domain test:loop / test:subagent                 passed
+```
+
+### 14.5 `child_completed` 接线（2026-12-01）
+
+之前 `wait_subagent` 是在工具内部 `await`，父任务一直占着租约阻塞；`waiting_child` 状态没有生产者，
+唤醒器里 `child_completed` 只有判定。现在补成完整链路：
+
+```text
+模型调用 wait_subagent
+  -> permissionCheck 拦截（工具执行前）
+  -> 还有 queued/running 的子任务 -> throw ChildWaitRequiredError(childIds)
+  -> turn.status = 'waiting_child'
+  -> orchestrator.parkForChild: running -> waiting_child（释放 lease，attempt 不变）
+  -> 子任务终态：SubagentRuntime.finish -> createWakeup(child_completed, sourceId=childRunId)
+  -> WakeupCoordinator: 父任务 waiting_child 且无未结束子任务 -> resume
+  -> 从 checkpoint 重放 wait_subagent（子任务已结束，直接返回结果）
+```
+
+- Store 新增 `parkForChild` / `wakeFromChild`（SQLite + Memory，行为一致）；
+- `SubagentRuntime.finish()` 在所有终态（completed/failed/cancelled/blocked）后调用
+  `notifyParentOfChild()`，spawn 失败路径同样登记；
+- 幂等键 `(taskId, child_completed, childRunId, attempt)`：重复完成不会重复唤醒；
+- `recover()` 对 `waiting_child` 不再直接 `blocked`：子任务未结束就 defer，结束就恢复；
+- 子任务等待不再依赖 `wait_subagent` 的 timeout 语义，改由唤醒器推进（无模型运行时也成立）。
+
+验证：
+
+```text
+domain test:subagent   39 通过（新增 child_completed 生产者与幂等断言）
+domain test:wakeup     passed（新增 park/wake、判定等待、编排器端到端）
 ```
 
 ---

@@ -27,6 +27,10 @@ const WAITING_PROCESS_TEXT =
 const WAITING_USER_TEXT =
   '任务已转入 waiting_user：等待用户审批或回答，决定后会自动唤醒并继续。';
 
+/** waiting_child 期间返回给调用方的占位文本（不是任务结果）。 */
+const WAITING_CHILD_TEXT =
+  '任务已转入 waiting_child：子任务仍在执行，完成后会自动唤醒并继续。';
+
 export interface TaskOrchestratorConfig {
   taskStore: TaskStore;
   sessionStorage?: SessionStorage;
@@ -192,6 +196,23 @@ export class TaskOrchestrator extends EventEmitter {
       const latest = await this.config.taskStore.getTask(taskId);
       return latest ? this.resultText(latest) : '';
     }
+    if (task.status === 'waiting_child') {
+      const unfinished = (await this.config.taskStore.listChildren(taskId))
+        .filter(child => child.status === 'queued' || child.status === 'running');
+      if (unfinished.length > 0) return '';
+      const woken = await this.config.taskStore.wakeFromChild(taskId, this.workerId);
+      if (!woken) {
+        const latest = await this.config.taskStore.getTask(taskId);
+        return latest ? this.resultText(latest) : '';
+      }
+      const execution = this.execute(taskId, undefined, true, woken.attempt);
+      this.active.set(taskId, execution);
+      const clearActive = () => {
+        if (this.active.get(taskId) === execution) this.active.delete(taskId);
+      };
+      void execution.then(clearActive, clearActive);
+      return execution;
+    }
 
     if (task.status === 'waiting_user') {
       // 还有没决定的审批：保持等待，不消耗 attempt。
@@ -262,6 +283,20 @@ export class TaskOrchestrator extends EventEmitter {
           const outcome = await this.observeTaskProcessWait(task.id);
           return outcome === 'blocked' ? 'blocked' as const : 'started' as const;
         }
+        if (task.status === 'waiting_child') {
+          // P3-D：子任务还在跑就保持等待（child_completed 唤醒），都结束了才恢复。
+          const children = await this.config.taskStore.listChildren(task.id);
+          const unfinished = children.filter(child =>
+            child.status === 'queued' || child.status === 'running',
+          );
+          if (unfinished.length > 0) return 'deferred' as const;
+          await this.appendTaskEvent(task.id, 'task-recovery-started', {
+            rootId: task.rootId,
+            workerId: this.workerId,
+            phase: 'waiting_child',
+          });
+          return this.resume(task.id);
+        }
         if (task.status === 'waiting_user') {
           // P3-C：还有 pending 审批就保持等待；都决定了才唤醒。
           const pending = await this.config.taskStore.listPendingApprovals(task.id);
@@ -288,17 +323,12 @@ export class TaskOrchestrator extends EventEmitter {
         const tree = await this.config.taskStore.recoverTaskTree(task.rootId);
         const waitingChild = tree.find(member => member.status === 'waiting_child');
         if (waitingChild) {
-          // P2 will use the checkpoint to resume the parent at the child-wait boundary.
-          // Re-running the original prompt here could create duplicate children.
-          const reason = 'waiting-child-requires-checkpoint';
-          const changed = await this.config.taskStore.updateTaskStatus(task.id, 'blocked', {
-            error: `Task recovery deferred: ${reason}`,
-          });
+          // 子任务还在等（根任务自身不是 waiting_child 的边界情况）：保持等待。
           await this.appendTaskEvent(task.id, 'task-recovery-deferred', {
-            reason,
-            changed,
+            reason: 'child-still-running',
+            changed: false,
           });
-          return 'blocked' as const;
+          return 'deferred' as const;
         }
         if (!recoverable.has(task.id)) {
           // 租约还有效：说明另一个 worker 正在跑，本轮不接管。
@@ -718,6 +748,7 @@ export class TaskOrchestrator extends EventEmitter {
             output?: string;
             checkpointId?: string;
             approvalId?: string;
+            childIds?: string[];
             reason?: string;
             error?: { message: string };
           }>;
@@ -729,6 +760,7 @@ export class TaskOrchestrator extends EventEmitter {
             output?: string;
             checkpointId?: string;
             approvalId?: string;
+            childIds?: string[];
             reason?: string;
             error?: { message: string };
           }>;
@@ -758,6 +790,23 @@ export class TaskOrchestrator extends EventEmitter {
             turn = await durableAgent.resume(claimed.id, turn.checkpointId);
           }
 
+          if (turn.status === 'waiting_child') {
+            // P3-D：子任务还没结束，父任务让出 lease，等 child_completed 唤醒。
+            const childIds = turn.childIds ?? [];
+            const parked = await this.config.taskStore.parkForChild(
+              taskId,
+              this.workerId,
+              claimed.attempt,
+              childIds,
+            );
+            if (!parked) throw leaseLostError(taskId, claimed.attempt);
+            await this.appendTaskEvent(taskId, 'task-waiting-child', {
+              childIds,
+              attempt: claimed.attempt,
+            });
+            this.startWakeups();
+            return WAITING_CHILD_TEXT;
+          }
           if (turn.status === 'waiting_user') {
             // P3-C：审批已落库，任务让出 lease 等待用户决定；
             // after_llm checkpoint 保留，恢复时复用同一个 tool call。

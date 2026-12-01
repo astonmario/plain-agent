@@ -1081,6 +1081,93 @@ export class SQLiteTaskStore implements TaskStore {
     }
   }
 
+  /** running -> waiting_child：子任务还没跑完，释放租约等唤醒。 */
+  async parkForChild(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    childIds: string[],
+  ): Promise<boolean> {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const changed = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'waiting_child',
+            lease_owner = NULL,
+            lease_until = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'running'
+          AND lease_owner = ?
+          AND attempt = ?
+          AND lease_until > ?
+      `).run(now, taskId, workerId, attempt, now) as any;
+      if (Number(changed?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.insertEvent(taskId, 'status-changed', {
+        from: 'running',
+        to: 'waiting_child',
+      }, now);
+      this.insertEvent(taskId, 'task-waiting-child', { attempt, childIds }, now);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** waiting_child -> running：子任务都结束后接管租约。 */
+  async wakeFromChild(taskId: string, workerId: string): Promise<TaskRecord | null> {
+    const now = Date.now();
+    const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const task = await this.getTask(taskId);
+      if (!task || task.status !== 'waiting_child') {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      if (task.leaseUntil !== undefined && task.leaseUntil > now) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      const pending = this.db.prepare(`
+        SELECT COUNT(1) AS count FROM tasks
+        WHERE parent_id = ? AND status IN ('queued', 'running')
+      `).get(taskId) as any;
+      if (Number(pending?.count ?? 0) > 0) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      const changed = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+        WHERE id = ? AND status = 'waiting_child'
+      `).run(workerId, leaseUntil, now, taskId) as any;
+      if (Number(changed?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      this.insertEvent(taskId, 'status-changed', {
+        from: 'waiting_child',
+        to: 'running',
+      }, now);
+      this.insertEvent(taskId, 'task-woken', {
+        attempt: task.attempt,
+        reason: 'child-completed',
+      }, now);
+      this.db.exec('COMMIT');
+      return this.getTask(taskId);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   async createApproval(request: TaskApprovalRequest): Promise<TaskApprovalRecord> {
     const now = Date.now();
     if (request.kind === 'permission' && request.callId) {

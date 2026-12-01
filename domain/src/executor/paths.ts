@@ -27,3 +27,16 @@ export function resolveSandboxCwd(policy: SandboxPolicy, requested?: string): st
   }
   return target;
 }
+
+/**
+ * 从沙盒策略派生路径守卫边界
+ *
+ * 文件工具与命令执行共用同一份 readRoots / writeRoots，
+ * 避免「命令能写但只读工具不能读」这类策略漂移。
+ */
+export function toPathPolicy(policy: SandboxPolicy): {
+  readRoots: string[];
+  writeRoots: string[];
+} {
+  return { readRoots: [...policy.readRoots], writeRoots: [...policy.writeRoots] };
+}

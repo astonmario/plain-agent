@@ -13,7 +13,7 @@ export { sandboxPolicyFor, buildSandboxEnv } from './policy';
 export type { SandboxPermissionMode } from './policy';
 export { isNetworkAllowed, networkDenialMessage, hostOf } from './network';
 export { OSResourceMonitor, summarizeTree } from './monitor';
-export { resolveSandboxCwd, withinRoots } from './paths';
+export { resolveSandboxCwd, toPathPolicy, withinRoots } from './paths';
 export { LocalProcessExecutor } from './local';
 export {
   CONTAINER_WORKDIR,

@@ -129,6 +129,7 @@ export {
   resolveSandboxCwd,
   sandboxPolicyFor,
   summarizeTree,
+  toPathPolicy,
   withinRoots,
 } from './executor';
 export type {

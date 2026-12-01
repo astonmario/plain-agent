@@ -17,7 +17,6 @@
 
 import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
-import { homedir } from 'os';
 import { resolve } from 'path';
 import { agentLoop } from './loop';
 import type { AgentLoopBoundary, AgentLoopOptions } from './loop';
@@ -48,7 +47,7 @@ import type { TaskVerificationPolicy } from './tasks/verification';
 import type { AgentRuntime } from './runtime/types';
 import { stampEvent } from './runtime/event-meta';
 import { PathGuard } from './tools/path-guard';
-import { createSandboxExecutor, sandboxPolicyFor } from './executor';
+import { createSandboxExecutor, sandboxPolicyFor, toPathPolicy } from './executor';
 import type { Executor, SandboxPolicy } from './executor';
 import { listTouchedFiles, resetTouchedFiles } from './tools/file';
 import {
@@ -448,9 +447,9 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     // 技能每任务重新扫描：新建/修改的技能下一条任务即可用
     const skills = discoverSkills(process.cwd());
     const workspaceRoot = this.currentWorkspaceRoot();
-    const pathGuard = this.createPathGuard(workspaceRoot);
-    // P1：permissionMode -> SandboxPolicy，命令统一交给执行器
+    // P1：permissionMode -> SandboxPolicy，命令与文件工具共用同一份边界
     const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
+    const pathGuard = this.createPathGuard(sandbox);
     const executor = await this.resolveExecutor(sandbox);
     const ctx: ToolContext = {
       signal: abortController.signal, // 用于取消任务执行
@@ -883,8 +882,8 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     resetTouchedFiles(this.sessionId);
     const skills = discoverSkills(process.cwd());
     const workspaceRoot = this.currentWorkspaceRoot();
-    const pathGuard = this.createPathGuard(workspaceRoot);
     const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
+    const pathGuard = this.createPathGuard(sandbox);
     const executor = await this.resolveExecutor(sandbox);
     const ctx: ToolContext = {
       signal: abortController.signal,
@@ -1334,14 +1333,9 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     return resolve(option ?? process.cwd());
   }
 
-  /** 按策略构建路径守卫；默认读 workspace + home，写仅 workspace */
-  private createPathGuard(workspace: string): PathGuard {
-    return new PathGuard(
-      this.config.pathPolicy ?? {
-        readRoots: [workspace, homedir()],
-        writeRoots: [workspace],
-      },
-    );
+  /** 路径守卫：默认与 SandboxPolicy 共用同一份读写边界，config.pathPolicy 可覆盖 */
+  private createPathGuard(sandbox: SandboxPolicy): PathGuard {
+    return new PathGuard(this.config.pathPolicy ?? toPathPolicy(sandbox));
   }
 
   /**

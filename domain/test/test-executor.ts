@@ -16,9 +16,11 @@ import {
   isNetworkAllowed,
   sandboxPolicyFor,
   summarizeTree,
+  toPathPolicy,
 } from '../src/executor';
 import { bashTool } from '../src/tools/bash';
 import { httpGetTool } from '../src/tools/network';
+import { PathGuard, PathViolationError } from '../src/tools/path-guard';
 import type { ToolContext } from '../src/types';
 
 let pass = 0;
@@ -207,6 +209,45 @@ function ctxOf(policy: ReturnType<typeof sandboxPolicyFor>): ToolContext {
     useContainer || (containerFromFactory.kind === 'local-process' && fallbackReasons.length === 1),
     `${containerFromFactory.kind} / ${fallbackReasons.join(';')}`,
   );
+
+  // ---- 路径策略统一 ----
+  console.log('\n[路径策略统一]');
+  const readDir = mkdtempSync(join(tmpdir(), 'pa-read-'));
+  const writeDir = mkdtempSync(join(tmpdir(), 'pa-write-'));
+  const unifiedPolicy = {
+    ...standard,
+    workspaceRoot: writeDir,
+    readRoots: [writeDir, readDir],
+    writeRoots: [writeDir],
+  };
+  const unified = toPathPolicy(unifiedPolicy);
+  check(
+    '守卫边界来自 SandboxPolicy',
+    unified.readRoots.length === 2 && unified.writeRoots.length === 1 && unified.writeRoots[0] === writeDir,
+    JSON.stringify(unified),
+  );
+
+  const guard = new PathGuard(unified);
+  check('策略读根内可读', Boolean(guard.resolveRead(join(readDir, 'a.txt'), writeDir)));
+
+  let writeDenied = false;
+  try {
+    guard.resolveWrite(join(readDir, 'b.txt'), writeDir);
+  } catch (error) {
+    writeDenied = error instanceof PathViolationError;
+  }
+  check('读根之外的写被拒绝', writeDenied);
+
+  let workspaceWriteOk = true;
+  try {
+    guard.resolveWrite(join(writeDir, 'c.txt'), writeDir);
+  } catch {
+    workspaceWriteOk = false;
+  }
+  check('写根内可写', workspaceWriteOk);
+
+  rmSync(readDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  rmSync(writeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 
   // ---- bash 工具走执行器 ----
   console.log('\n[bash 工具]');

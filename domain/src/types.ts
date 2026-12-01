@@ -129,6 +129,11 @@ export interface ToolContext {
   permissionCheck?: (tool: Tool, args: any) => Promise<boolean>;
   /** bash 后台任务注册表（JobRegistry）；undefined = 后台任务不可用 */
   jobs?: any;
+  /**
+   * P3-B：后台进程生命周期落库适配器（DurableProcessTracker）。
+   * 只有存在持久任务时才有值；交互式会话保持纯内存行为。
+   */
+  processTracker?: import('./tools/jobs').JobProcessTracker;
   /** Windows 上 Git Bash 路径（可选，用于 bash 工具） */
   gitBashPath?: string;
   /** 可用技能注册表（agent 每次提交任务时构建；use_skill 用） */

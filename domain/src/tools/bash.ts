@@ -13,7 +13,7 @@ import type { Tool, ToolContext } from '../types';
 import { killTree, detachedIfPosix } from './process-kill';
 import { createStreamDecoder } from './text-decode';
 import { resolveShell } from './shell';
-import type { JobRegistry } from './jobs';
+import type { JobProcessTracker, JobRegistry } from './jobs';
 
 const BASH_DEFAULT_TIMEOUT_MS = 120_000;
 const BASH_MAX_TIMEOUT_MS = 600_000;
@@ -143,7 +143,11 @@ export const bashTool: Tool = {
       if (!jobs) return 'Error: 后台任务不可用';
       try {
         const { binary, cwd } = resolveShell(process.cwd(), (ctx as any).gitBashPath);
-        const id = jobs.launch(binary, ['-c', command], cwd, intent, ctx.sessionId);
+        const tracker = (ctx as any).processTracker as JobProcessTracker | undefined;
+        const track = tracker && ctx.taskId && ctx.toolCallId
+          ? { taskId: ctx.taskId, callId: ctx.toolCallId, tracker }
+          : undefined;
+        const id = await jobs.launch(binary, ['-c', command], cwd, intent, ctx.sessionId, track);
         return `后台任务已启动：job_id=${id}\n用 job_output 工具查看输出（参数 id="${id}"），完成后用 job_kill 终止（如需）。`;
       } catch (err) {
         return `Error: ${(err as Error).message}`;

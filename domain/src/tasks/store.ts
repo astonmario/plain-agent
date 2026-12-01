@@ -1,12 +1,23 @@
 import type { TaskEventRecord, TaskRecord, TaskStatus } from './types';
 import type { TaskCheckpoint } from './checkpoints';
 import type {
+  SettleProcessInput,
+  TaskProcessIntent,
+  TaskProcessRecord,
+} from './processes';
+import type {
   TaskVerificationRecord,
   VerificationCheckOutcome,
   VerificationCheckSeed,
 } from './verification';
 
 export type TaskTerminalStatus = 'completed' | 'failed' | 'cancelled';
+
+export interface ProcessWakeResult {
+  task: TaskRecord;
+  /** 已 settle 且本次被标记 consumed 的进程记录；结果只应回注这一次。 */
+  records: TaskProcessRecord[];
+}
 
 export interface TaskStore {
   createTask(task: TaskRecord): Promise<void>;
@@ -54,6 +65,17 @@ export interface TaskStore {
   claimTask(taskId: string, workerId: string): Promise<TaskRecord | null>;
   renewLease(taskId: string, workerId: string, attempt?: number): Promise<boolean>;
   releaseLease(taskId: string, workerId: string, attempt?: number): Promise<boolean>;
+  /**
+   * running -> waiting_process：释放租约但保留 attempt 与 checkpoint。
+   * Guard: status='running' AND lease_owner AND attempt AND lease 未过期。
+   */
+  parkAttempt(taskId: string, workerId: string, attempt: number, reason: string): Promise<boolean>;
+  /**
+   * waiting_process -> running：唤醒时接管租约，attempt 不变。
+   * 只有在该任务已无 open 进程时才会成功；同时把已 settle 且未回注的进程记录
+   * 标记为 consumed，保证结果只回注一次。
+   */
+  wakeProcessWait(taskId: string, workerId: string): Promise<ProcessWakeResult | null>;
   recoverExpiredTasks(now?: number): Promise<number>;
   /**
    * Tasks that can be resumed without an external wakeup.
@@ -127,5 +149,30 @@ export interface TaskStore {
   ): Promise<'completed' | 'failed' | null>;
 
   deleteTasksBySession(sessionId: string): Promise<void>;
+
+  // ---- P3-B：后台进程持久化观察 ----
+
+  /** 写入进程启动意图；同 (taskId, attempt, callId) 幂等，已存在时直接返回它。 */
+  createProcess(intent: TaskProcessIntent): Promise<TaskProcessRecord>;
+  /** 确认 spawn 成功：starting -> running，写入 pid/日志路径。 */
+  markProcessRunning(
+    processId: string,
+    pid: number | undefined,
+    patch?: { logPath?: string; outputTail?: string },
+  ): Promise<boolean>;
+  /**
+   * 写入终态。幂等：已经是终态时返回 false，不覆盖已有 exit code / 输出。
+   * 终态与 task-process-* 事件在同一个事务里写入。
+   */
+  finishProcess(processId: string, outcome: SettleProcessInput): Promise<boolean>;
+  /** 刷新观察时间（用于宽限窗口和恢复探测）。 */
+  touchProcess(processId: string, patch?: { outputTail?: string; pid?: number }): Promise<boolean>;
+  getProcess(processId: string): Promise<TaskProcessRecord | null>;
+  getProcessByCall(taskId: string, attempt: number, callId: string): Promise<TaskProcessRecord | null>;
+  listProcesses(taskId: string): Promise<TaskProcessRecord[]>;
+  /** 未 settle 的进程（starting/running），可按 taskId 过滤。 */
+  listOpenProcesses(taskId?: string): Promise<TaskProcessRecord[]>;
+  /** settle 但还没回注给模型的进程记录。 */
+  listUnconsumedProcesses(taskId: string): Promise<TaskProcessRecord[]>;
 }
 

@@ -8,7 +8,14 @@ import type {
   VerificationStatus,
 } from './verification';
 import { canTransition, normalizeTaskStatus } from './transitions';
-import type { TaskStore, TaskTerminalStatus } from './store';
+import type { ProcessWakeResult, TaskStore, TaskTerminalStatus } from './store';
+import type {
+  SettleProcessInput,
+  TaskProcessIntent,
+  TaskProcessRecord,
+  TaskProcessStatus,
+} from './processes';
+import { isOpenProcessStatus, processFingerprint } from './processes';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 
@@ -32,6 +39,7 @@ export class MemoryTaskStore implements TaskStore {
   private events = new Map<string, TaskEventRecord[]>();
   private checkpoints = new Map<string, TaskCheckpoint>();
   private verifications = new Map<string, TaskVerificationRecord>();
+  private processes = new Map<string, TaskProcessRecord>();
   private nextSeq = 1;
 
   async createTask(task: TaskRecord): Promise<void> {
@@ -696,6 +704,214 @@ export class MemoryTaskStore implements TaskStore {
     );
   }
 
+  async parkAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason: string,
+  ): Promise<boolean> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'running') return false;
+    if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
+    task.status = 'waiting_process';
+    task.leaseOwner = undefined;
+    task.leaseUntil = undefined;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'running',
+      to: 'waiting_process',
+    });
+    await this.appendEvent(taskId, 'task-waiting-process', { attempt, reason });
+    return true;
+  }
+
+  async wakeProcessWait(taskId: string, workerId: string): Promise<ProcessWakeResult | null> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'waiting_process') return null;
+    if (task.leaseUntil !== undefined && task.leaseUntil > now) return null;
+
+    const open = [...this.processes.values()].some(
+      record => record.taskId === taskId && isOpenProcessStatus(record.status),
+    );
+    if (open) return null;
+
+    const records = [...this.processes.values()]
+      .filter(record => record.taskId === taskId && record.consumedAt === undefined)
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(clone);
+
+    task.status = 'running';
+    task.leaseOwner = workerId;
+    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.updatedAt = now;
+    for (const record of records) {
+      const stored = this.processes.get(record.id);
+      if (stored) stored.consumedAt = now;
+    }
+
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'waiting_process',
+      to: 'running',
+    });
+    await this.appendEvent(taskId, 'task-woken', {
+      attempt: task.attempt,
+      reason: 'process-completed',
+      processes: records.map(record => ({
+        callId: record.callId,
+        status: record.status,
+        exitCode: record.exitCode ?? null,
+      })),
+    });
+    return {
+      task: clone(task),
+      records: records.map(record => ({ ...record, consumedAt: now })),
+    };
+  }
+
+  async createProcess(intent: TaskProcessIntent): Promise<TaskProcessRecord> {
+    const existing = [...this.processes.values()].find(
+      record =>
+        record.taskId === intent.taskId &&
+        record.attempt === intent.attempt &&
+        record.callId === intent.callId,
+    );
+    if (existing) return clone(existing);
+
+    const now = Date.now();
+    const record: TaskProcessRecord = {
+      id: intent.id ?? randomUUID(),
+      taskId: intent.taskId,
+      attempt: intent.attempt,
+      callId: intent.callId,
+      command: intent.command,
+      cwd: intent.cwd,
+      pid: intent.pid,
+      logPath: intent.logPath,
+      status: 'starting',
+      fingerprint: processFingerprint(intent.command, intent.cwd),
+      startedAt: intent.startedAt ?? now,
+      lastObservedAt: now,
+    };
+    this.processes.set(record.id, record);
+    await this.appendEvent(intent.taskId, 'process-intent', {
+      processId: record.id,
+      callId: record.callId,
+      attempt: record.attempt,
+      command: record.command,
+    });
+    return clone(record);
+  }
+
+  async markProcessRunning(
+    processId: string,
+    pid: number | undefined,
+    patch: { logPath?: string; outputTail?: string } = {},
+  ): Promise<boolean> {
+    const record = this.processes.get(processId);
+    if (!record || record.status !== 'starting') return false;
+    record.status = 'running';
+    if (pid !== undefined) record.pid = pid;
+    if (patch.logPath !== undefined) record.logPath = patch.logPath;
+    if (patch.outputTail !== undefined) record.outputTail = patch.outputTail;
+    record.lastObservedAt = Date.now();
+    await this.appendEvent(record.taskId, 'process-started', {
+      processId,
+      callId: record.callId,
+      attempt: record.attempt,
+      pid: record.pid ?? null,
+    });
+    return true;
+  }
+
+  async finishProcess(processId: string, outcome: SettleProcessInput): Promise<boolean> {
+    const record = this.processes.get(processId);
+    if (!record || !isOpenProcessStatus(record.status)) return false;
+    const now = Date.now();
+    record.status = outcome.status;
+    if (outcome.exitCode !== undefined) record.exitCode = outcome.exitCode;
+    if (outcome.outputTail !== undefined) record.outputTail = outcome.outputTail;
+    if (outcome.error !== undefined) record.error = outcome.error;
+    record.finishedAt = now;
+    record.lastObservedAt = now;
+    const eventType = outcome.status === 'completed'
+      ? 'process-completed'
+      : outcome.status === 'cancelled'
+        ? 'process-cancelled'
+        : outcome.status === 'unknown'
+          ? 'process-unknown'
+          : 'process-failed';
+    await this.appendEvent(record.taskId, eventType, {
+      processId,
+      callId: record.callId,
+      attempt: record.attempt,
+      exitCode: outcome.exitCode ?? null,
+      error: outcome.error ?? null,
+    });
+    return true;
+  }
+
+  async touchProcess(
+    processId: string,
+    patch: { outputTail?: string; pid?: number } = {},
+  ): Promise<boolean> {
+    const record = this.processes.get(processId);
+    if (!record) return false;
+    record.lastObservedAt = Date.now();
+    if (patch.outputTail !== undefined) record.outputTail = patch.outputTail;
+    if (patch.pid !== undefined) record.pid = patch.pid;
+    return true;
+  }
+
+  async getProcess(processId: string): Promise<TaskProcessRecord | null> {
+    const record = this.processes.get(processId);
+    return record ? clone(record) : null;
+  }
+
+  async getProcessByCall(
+    taskId: string,
+    attempt: number,
+    callId: string,
+  ): Promise<TaskProcessRecord | null> {
+    const record = [...this.processes.values()].find(
+      candidate =>
+        candidate.taskId === taskId &&
+        candidate.attempt === attempt &&
+        candidate.callId === callId,
+    );
+    return record ? clone(record) : null;
+  }
+
+  async listProcesses(taskId: string): Promise<TaskProcessRecord[]> {
+    return [...this.processes.values()]
+      .filter(record => record.taskId === taskId)
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(clone);
+  }
+
+  async listOpenProcesses(taskId?: string): Promise<TaskProcessRecord[]> {
+    return [...this.processes.values()]
+      .filter(record =>
+        isOpenProcessStatus(record.status as TaskProcessStatus) &&
+        (taskId === undefined || record.taskId === taskId),
+      )
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(clone);
+  }
+
+  async listUnconsumedProcesses(taskId: string): Promise<TaskProcessRecord[]> {
+    return [...this.processes.values()]
+      .filter(record =>
+        record.taskId === taskId &&
+        record.consumedAt === undefined &&
+        !isOpenProcessStatus(record.status),
+      )
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(clone);
+  }
+
   async appendEvent(taskId: string, type: string, data: unknown): Promise<TaskEventRecord> {
     const event: TaskEventRecord = {
       seq: this.nextSeq++,
@@ -732,6 +948,9 @@ export class MemoryTaskStore implements TaskStore {
         for (const verification of this.verifications.values()) {
           if (verification.taskId === task.id) this.verifications.delete(verification.id);
         }
+        for (const processRecord of [...this.processes.values()]) {
+          if (processRecord.taskId === task.id) this.processes.delete(processRecord.id);
+        }
       }
     }
   }
@@ -741,6 +960,7 @@ export class MemoryTaskStore implements TaskStore {
     this.events.clear();
     this.checkpoints.clear();
     this.verifications.clear();
+    this.processes.clear();
     this.nextSeq = 1;
   }
 }

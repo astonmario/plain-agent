@@ -87,6 +87,8 @@ export {
   runVerificationCheck,
   runVerificationFlow,
   resumeVerificationFlow,
+  DurableProcessTracker,
+  observeTaskProcesses,
 } from './tasks';
 
 export type {
@@ -157,4 +159,9 @@ export type {
   VerificationStatus,
   VerificationCheckRunner,
   VerificationRunContext,
+  TaskProcessRecord,
+  TaskProcessIntent,
+  TaskProcessStatus,
+  TaskProcessObservation,
+  ProcessWakeResult,
 } from './tasks';

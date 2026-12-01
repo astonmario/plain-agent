@@ -8,7 +8,14 @@ import type {
   VerificationStatus,
 } from './verification';
 import { canTransition, normalizeTaskStatus } from './transitions';
-import type { TaskStore, TaskTerminalStatus } from './store';
+import type { ProcessWakeResult, TaskStore, TaskTerminalStatus } from './store';
+import type {
+  SettleProcessInput,
+  TaskProcessIntent,
+  TaskProcessRecord,
+  TaskProcessStatus,
+} from './processes';
+import { isOpenProcessStatus, processFingerprint } from './processes';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 const CLAIMABLE_STATUSES = ['queued', 'running'] as const;
@@ -119,6 +126,32 @@ export class SQLiteTaskStore implements TaskStore {
         ON task_verifications(task_id, attempt, started_at);
       CREATE INDEX IF NOT EXISTS idx_task_verification_checks_status
         ON task_verification_checks(verification_id, status);
+
+      CREATE TABLE IF NOT EXISTS task_processes (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        call_id TEXT NOT NULL,
+        command TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        pid INTEGER,
+        log_path TEXT,
+        status TEXT NOT NULL,
+        exit_code INTEGER,
+        output_tail TEXT,
+        error TEXT,
+        fingerprint TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER,
+        last_observed_at INTEGER NOT NULL,
+        consumed_at INTEGER,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_task_processes_call
+        ON task_processes(task_id, attempt, call_id);
+      CREATE INDEX IF NOT EXISTS idx_task_processes_open
+        ON task_processes(status, last_observed_at);
     `);
     this.ensureColumn('delegation_json', 'TEXT');
     this.ensureColumn('depth', 'INTEGER');
@@ -598,6 +631,331 @@ export class SQLiteTaskStore implements TaskStore {
       WHERE id = ? AND lease_owner = ? ${attemptClause}
     `).run(...params) as any;
     return Number(result?.changes ?? 0) === 1;
+  }
+
+  /**
+   * running -> waiting_process。释放租约，保留 attempt / checkpoint，
+   * 让任务可以安全等待外部进程，而不是占着 lease 空转。
+   */
+  async parkAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason: string,
+  ): Promise<boolean> {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const changed = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'waiting_process',
+            lease_owner = NULL,
+            lease_until = NULL,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'running'
+          AND lease_owner = ?
+          AND attempt = ?
+          AND lease_until > ?
+      `).run(now, taskId, workerId, attempt, now) as any;
+      if (Number(changed?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.insertEvent(taskId, 'status-changed', {
+        from: 'running',
+        to: 'waiting_process',
+      }, now);
+      this.insertEvent(taskId, 'task-waiting-process', { attempt, reason }, now);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /**
+   * waiting_process -> running：唤醒时接管租约，attempt 不变。
+   * 只有在该任务没有 open 进程时才成功，并把已 settle 的进程结果标记为已回注。
+   */
+  async wakeProcessWait(taskId: string, workerId: string): Promise<ProcessWakeResult | null> {
+    const now = Date.now();
+    const leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const task = await this.getTask(taskId);
+      if (!task || task.status !== 'waiting_process') {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      if (task.leaseUntil !== undefined && task.leaseUntil > now) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      const open = this.db.prepare(`
+        SELECT COUNT(1) AS count FROM task_processes
+        WHERE task_id = ? AND status IN ('starting', 'running')
+      `).get(taskId) as any;
+      if (Number(open?.count ?? 0) > 0) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+
+      const rows = this.db.prepare(`
+        SELECT * FROM task_processes
+        WHERE task_id = ? AND consumed_at IS NULL
+        ORDER BY started_at ASC
+      `).all(taskId) as any[];
+
+      const changed = this.db.prepare(`
+        UPDATE tasks
+        SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+        WHERE id = ? AND status = 'waiting_process'
+      `).run(workerId, leaseUntil, now, taskId) as any;
+      if (Number(changed?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return null;
+      }
+      this.db.prepare(`
+        UPDATE task_processes SET consumed_at = ?
+        WHERE task_id = ? AND consumed_at IS NULL
+      `).run(now, taskId);
+
+      this.insertEvent(taskId, 'status-changed', {
+        from: 'waiting_process',
+        to: 'running',
+      }, now);
+      this.insertEvent(taskId, 'task-woken', {
+        attempt: task.attempt,
+        reason: 'process-completed',
+        processes: rows.map(row => ({
+          callId: row.call_id,
+          status: row.status,
+          exitCode: row.exit_code ?? null,
+        })),
+      }, now);
+      this.db.exec('COMMIT');
+
+      const updated = await this.getTask(taskId);
+      if (!updated) return null;
+      return {
+        task: updated,
+        records: rows.map(row => this.processFromRow({ ...row, consumed_at: now })),
+      };
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async createProcess(intent: TaskProcessIntent): Promise<TaskProcessRecord> {
+    const now = Date.now();
+    const id = intent.id ?? randomUUID();
+    const fingerprint = processFingerprint(intent.command, intent.cwd);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`
+        INSERT INTO task_processes (
+          id, task_id, attempt, call_id, command, cwd, pid, log_path,
+          status, fingerprint, started_at, last_observed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)
+        ON CONFLICT(task_id, attempt, call_id) DO NOTHING
+      `).run(
+        id,
+        intent.taskId,
+        intent.attempt,
+        intent.callId,
+        intent.command,
+        intent.cwd,
+        intent.pid ?? null,
+        intent.logPath ?? null,
+        fingerprint,
+        intent.startedAt ?? now,
+        now,
+      );
+      const row = this.db.prepare(`
+        SELECT * FROM task_processes
+        WHERE task_id = ? AND attempt = ? AND call_id = ?
+      `).get(intent.taskId, intent.attempt, intent.callId) as any;
+      // 只有真正新建时写事件；重复调用（重启重放）不再产生第二条意图事件。
+      if (row && row.id === id) {
+        this.insertEvent(intent.taskId, 'process-intent', {
+          processId: row.id,
+          callId: intent.callId,
+          attempt: intent.attempt,
+          command: intent.command,
+        }, now);
+      }
+      this.db.exec('COMMIT');
+      return this.processFromRow(row);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async markProcessRunning(
+    processId: string,
+    pid: number | undefined,
+    patch: { logPath?: string; outputTail?: string } = {},
+  ): Promise<boolean> {
+    const now = Date.now();
+    const result = this.db.prepare(`
+      UPDATE task_processes
+      SET status = 'running',
+          pid = COALESCE(?, pid),
+          log_path = COALESCE(?, log_path),
+          output_tail = COALESCE(?, output_tail),
+          last_observed_at = ?
+      WHERE id = ? AND status = 'starting'
+    `).run(pid ?? null, patch.logPath ?? null, patch.outputTail ?? null, now, processId) as any;
+    if (Number(result?.changes ?? 0) !== 1) return false;
+    const record = await this.getProcess(processId);
+    if (record) {
+      await this.appendEvent(record.taskId, 'process-started', {
+        processId,
+        callId: record.callId,
+        attempt: record.attempt,
+        pid: record.pid ?? null,
+      });
+    }
+    return true;
+  }
+
+  async finishProcess(processId: string, outcome: SettleProcessInput): Promise<boolean> {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(`
+        SELECT * FROM task_processes WHERE id = ?
+      `).get(processId) as any;
+      if (!row || !isOpenProcessStatus(row.status as TaskProcessStatus)) {
+        // 幂等：已经是终态时不覆盖既有 exit code / 输出。
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      const changed = this.db.prepare(`
+        UPDATE task_processes
+        SET status = ?,
+            exit_code = ?,
+            output_tail = COALESCE(?, output_tail),
+            error = ?,
+            finished_at = ?,
+            last_observed_at = ?
+        WHERE id = ? AND status IN ('starting', 'running')
+      `).run(
+        outcome.status,
+        outcome.exitCode ?? null,
+        outcome.outputTail ?? null,
+        outcome.error ?? null,
+        now,
+        now,
+        processId,
+      ) as any;
+      if (Number(changed?.changes ?? 0) !== 1) {
+        this.db.exec('ROLLBACK');
+        return false;
+      }
+      this.insertEvent(row.task_id, processEventType(outcome.status), {
+        processId,
+        callId: row.call_id,
+        attempt: row.attempt,
+        exitCode: outcome.exitCode ?? null,
+        error: outcome.error ?? null,
+      }, now);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async touchProcess(
+    processId: string,
+    patch: { outputTail?: string; pid?: number } = {},
+  ): Promise<boolean> {
+    const result = this.db.prepare(`
+      UPDATE task_processes
+      SET last_observed_at = ?,
+          output_tail = COALESCE(?, output_tail),
+          pid = COALESCE(?, pid)
+      WHERE id = ?
+    `).run(Date.now(), patch.outputTail ?? null, patch.pid ?? null, processId) as any;
+    return Number(result?.changes ?? 0) === 1;
+  }
+
+  async getProcess(processId: string): Promise<TaskProcessRecord | null> {
+    const row = this.db.prepare(`
+      SELECT * FROM task_processes WHERE id = ?
+    `).get(processId) as any;
+    return row ? this.processFromRow(row) : null;
+  }
+
+  async getProcessByCall(
+    taskId: string,
+    attempt: number,
+    callId: string,
+  ): Promise<TaskProcessRecord | null> {
+    const row = this.db.prepare(`
+      SELECT * FROM task_processes
+      WHERE task_id = ? AND attempt = ? AND call_id = ?
+    `).get(taskId, attempt, callId) as any;
+    return row ? this.processFromRow(row) : null;
+  }
+
+  async listProcesses(taskId: string): Promise<TaskProcessRecord[]> {
+    const rows = this.db.prepare(`
+      SELECT * FROM task_processes WHERE task_id = ? ORDER BY started_at ASC
+    `).all(taskId) as any[];
+    return rows.map(row => this.processFromRow(row));
+  }
+
+  async listOpenProcesses(taskId?: string): Promise<TaskProcessRecord[]> {
+    const rows = taskId
+      ? this.db.prepare(`
+          SELECT * FROM task_processes
+          WHERE task_id = ? AND status IN ('starting', 'running')
+          ORDER BY started_at ASC
+        `).all(taskId) as any[]
+      : this.db.prepare(`
+          SELECT * FROM task_processes
+          WHERE status IN ('starting', 'running')
+          ORDER BY started_at ASC
+        `).all() as any[];
+    return rows.map(row => this.processFromRow(row));
+  }
+
+  async listUnconsumedProcesses(taskId: string): Promise<TaskProcessRecord[]> {
+    const rows = this.db.prepare(`
+      SELECT * FROM task_processes
+      WHERE task_id = ? AND consumed_at IS NULL AND status NOT IN ('starting', 'running')
+      ORDER BY started_at ASC
+    `).all(taskId) as any[];
+    return rows.map(row => this.processFromRow(row));
+  }
+
+  private processFromRow(row: any): TaskProcessRecord {
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      attempt: row.attempt,
+      callId: row.call_id,
+      command: row.command,
+      cwd: row.cwd,
+      pid: row.pid ?? undefined,
+      logPath: row.log_path ?? undefined,
+      status: row.status as TaskProcessStatus,
+      exitCode: row.exit_code ?? undefined,
+      outputTail: row.output_tail ?? undefined,
+      error: row.error ?? undefined,
+      fingerprint: row.fingerprint,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at ?? undefined,
+      lastObservedAt: row.last_observed_at,
+      consumedAt: row.consumed_at ?? undefined,
+    };
   }
 
   async recoverExpiredTasks(now = Date.now()): Promise<number> {
@@ -1258,6 +1616,20 @@ export class SQLiteTaskStore implements TaskStore {
   }
 
   async deleteTasksBySession(sessionId: string): Promise<void> {
+    // task_processes 用显式删除兜底：SQLite 的 FK 级联依赖 PRAGMA foreign_keys，
+    // 不能假设连接一定打开了它。
+    const rows = this.db.prepare(`
+      SELECT id FROM tasks
+      WHERE session_id = ?
+         OR root_id IN (SELECT root_id FROM tasks WHERE session_id = ?)
+    `).all(sessionId, sessionId) as any[];
+    if (rows.length > 0) {
+      const placeholders = rows.map(() => '?').join(', ');
+      const ids = rows.map(row => row.id);
+      this.db.prepare(`
+        DELETE FROM task_processes WHERE task_id IN (${placeholders})
+      `).run(...ids);
+    }
     this.db.prepare(`
       DELETE FROM tasks
       WHERE session_id = ?
@@ -1324,5 +1696,12 @@ function summarizeResult(result: unknown): {
     resultSummary,
     error: typeof value.error === 'string' ? value.error : undefined,
   };
+}
+
+function processEventType(status: SettleProcessInput['status']): string {
+  if (status === 'completed') return 'process-completed';
+  if (status === 'cancelled') return 'process-cancelled';
+  if (status === 'unknown') return 'process-unknown';
+  return 'process-failed';
 }
 

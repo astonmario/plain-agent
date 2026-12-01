@@ -22,6 +22,7 @@ import type { AgentLoopBoundary, AgentLoopOptions } from './loop';
 import { HistoryManager } from './history-manager';
 import { createHistoryLookupTool, createHistorySearchTool } from './tools/history-lookup';
 import { JobRegistry } from './tools/jobs';
+import { DurableProcessTracker } from './tasks/process-tracker';
 import { DEFAULT_SYSTEM_PROMPT } from './prompt';
 import { renderPreferencesPrompt } from './session-preferences';
 import { discoverSkills, skillsCatalogPrompt } from './skills';
@@ -99,6 +100,9 @@ export class PlainAgent extends EventEmitter {
 
   // bash 后台任务注册表
   private jobs = new JobRegistry();
+
+  // P3-B：后台进程生命周期落库（懒创建；没有 TaskStore 时为 undefined）
+  private processTrackerInstance?: DurableProcessTracker;
 
   // 后台任务完成订阅的退订函数
   private unsubscribeJobDone?: () => void;
@@ -476,6 +480,7 @@ export class PlainAgent extends EventEmitter {
         return await this.checkPermission(tool, args); // 权限检查回调
       },
       jobs: this.jobs, // bash 后台任务注册表
+      processTracker: this.getProcessTracker(), // P3-B：后台进程生命周期落库
       skills, // 可用技能注册表（use_skill / create_skill 用）
       subagentRuntime: this.subagentRuntime, // 子 Agent 运行时（spawn_subagent 等工具用）
     };
@@ -769,6 +774,17 @@ export class PlainAgent extends EventEmitter {
   }
 
   /**
+   * P3-B：后台进程生命周期落库适配器。
+   * 没有 TaskStore（纯内存 CLI 会话）时返回 undefined，后台任务保持原有行为。
+   */
+  private getProcessTracker(): DurableProcessTracker | undefined {
+    const store = this.getTaskStore();
+    if (!store) return undefined;
+    this.processTrackerInstance ??= new DurableProcessTracker({ store });
+    return this.processTrackerInstance;
+  }
+
+  /**
    * 把会话偏好追加到 system prompt。
    * 只改本次请求的副本，不写回 fullMessages / task transcript，
    * 避免偏好文本在历史里累积或影响 prompt 缓存之外的持久内容。
@@ -832,6 +848,7 @@ export class PlainAgent extends EventEmitter {
       storage: this.storage || undefined,
       permissionCheck: async (tool, args) => this.checkPermission(tool, args),
       jobs: this.jobs,
+      processTracker: this.getProcessTracker(),
       skills,
       subagentRuntime: this.subagentRuntime,
     };

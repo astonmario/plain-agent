@@ -28,6 +28,17 @@ async function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/** 轮询等待条件成立：taskkill /F 的耗时受系统负载影响，不用固定 sleep 断言。 */
+async function waitFor<T>(probe: () => T | null, timeoutMs = 3000): Promise<T | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = probe();
+    if (value) return value;
+    await sleep(50);
+  }
+  return null;
+}
+
 async function testLogFile(): Promise<void> {
   console.log('\n[日志文件双写]');
   const jobs = new JobRegistry();
@@ -39,7 +50,7 @@ async function testLogFile(): Promise<void> {
   mkdirSync(realLogDir, { recursive: true });
 
   try {
-    const id = jobs.launch('node', ['-e', 'console.log("hello"); console.error("world")'], process.cwd(), undefined, SESSION_ID);
+    const id = await jobs.launch('node', ['-e', 'console.log("hello"); console.error("world")'], process.cwd(), undefined, SESSION_ID);
 
     // 等待任务完成
     await sleep(500);
@@ -95,7 +106,7 @@ async function testDetachedMode(): Promise<void> {
   const jobs = new JobRegistry();
 
   // 启动一个长时间任务
-  const id = jobs.launch('node', ['-e', 'setTimeout(() => console.log("done"), 5000)'], process.cwd());
+  const id = await jobs.launch('node', ['-e', 'setTimeout(() => console.log("done"), 5000)'], process.cwd());
   await sleep(200); // 确保任务启动
 
   const before = jobs.get(id);
@@ -103,15 +114,17 @@ async function testDetachedMode(): Promise<void> {
 
   // 默认模式：killAll() 会终止
   jobs.killAll();
-  await sleep(200); // 等待进程真正退出
-  const afterKill = jobs.get(id);
   // killAll 只终止进程，不删记录；检查 done 标志或 exitCode
-  assert(afterKill !== null && (afterKill.done === true || afterKill.exitCode !== null), '默认模式下任务被终止');
+  const afterKill = await waitFor(() => {
+    const job = jobs.get(id);
+    return job !== null && (job.done === true || job.exitCode !== null) ? job : null;
+  });
+  assert(afterKill !== null, '默认模式下任务被终止');
 
   // detached 模式：killAll() 不终止
   const jobs2 = new JobRegistry();
   jobs2.setKillOnExit(false);
-  const id2 = jobs2.launch('node', ['-e', 'setTimeout(() => console.log("done"), 5000)'], process.cwd());
+  const id2 = await jobs2.launch('node', ['-e', 'setTimeout(() => console.log("done"), 5000)'], process.cwd());
   await sleep(200);
 
   jobs2.killAll(); // 应该跳过

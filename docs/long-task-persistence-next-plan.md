@@ -625,3 +625,72 @@ Lane E: Step 5（等待 Step 4）
 这样可以先把“任务完成是否可信”固定下来，再进入 OS 进程恢复这一块风险更高的工作。
 
 > **2026-10-18 更新：Step 0 + Step 1 已完成。** 计划文档 `docs/long-task-verification-plan.md`，coding 文档 `docs/long-task-verification-code-plan.md`。`verifying` 已具备租约续期、崩溃恢复（不重跑 Agent turn）、逐检查证据落库和 store 级完成守卫；CLI `--verify` 与 Desktop `settings.verification` 已接线。下一阶段为 P3-B（后台进程持久化观察）。
+
+---
+
+## 12. P3-B 实施状态（2026-12-01）
+
+Step 2（后台进程持久化观察 + `waiting_process` 恢复）已落地并通过回归。
+
+### 12.1 已落地
+
+| 能力 | 位置 |
+|---|---|
+| 进程生命周期模型、指纹、观察判定 | `domain/src/tasks/processes.ts` |
+| `task_processes` 表（唯一索引 `(task_id, attempt, call_id)`）、增量建表兼容旧库 | `domain/src/tasks/sqlite.ts` |
+| Memory 实现的等价行为 | `domain/src/tasks/memory.ts` |
+| Store 契约：`createProcess` / `markProcessRunning` / `finishProcess` / `touchProcess` / `getProcess` / `getProcessByCall` / `listProcesses` / `listOpenProcesses` / `listUnconsumedProcesses` / `parkAttempt` / `wakeProcessWait` | `domain/src/tasks/store.ts` |
+| 落库适配器：`intent -> running -> settled`，终态幂等 | `domain/src/tasks/process-tracker.ts` |
+| `JobRegistry.launch` 改为 async：**先落库再 spawn**，退出后写 terminal record 再通知 `onSettled` | `domain/src/tools/jobs.ts` |
+| bash 工具把 `taskId + toolCallId` 传给注册表 | `domain/src/tools/bash.ts` |
+| Agent 在存在 TaskStore 时注入 `DurableProcessTracker` | `domain/src/agent.ts` |
+| `parkAttempt` / `wakeProcessWait` / `observeWaitingProcesses` / 进程结果注入 | `domain/src/tasks/orchestrator.ts` |
+| 测试：`test:process`（Memory + SQLite 双跑，含真实子进程） | `domain/test/test-task-process-recovery.ts` |
+
+### 12.2 状态语义
+
+```text
+turn completed
+  -> listOpenProcesses(task) 非空
+  -> parkAttempt: running -> waiting_process（释放 lease，保留 attempt/checkpoint）
+  -> 进程退出：terminal record + process-completed 事件（同一事务）
+  -> 观察：无 open 进程 -> wakeProcessWait: waiting_process -> running（attempt 不变）
+  -> 注入进程结果（写一条 user 消息 + 清 checkpoint）
+  -> 新的 turn 重新推理，再进入 verifying
+```
+
+判定规则：
+
+- 进程存活（`process.kill(pid, 0)`）→ 继续等待；
+- 有 terminal record → `ready`，只唤醒一次；
+- `starting` 且无 pid、或 pid 消失且无 terminal record → 超过 `processGraceMs`（默认 2s）后 `unknown` → 任务 `blocked`，**不重跑命令**；
+- 每次唤醒只回注一次：`wakeProcessWait` 在同一事务里把已 settle 的记录写成 `consumed_at`。
+
+新增事件：`process-intent`、`process-started`、`process-observed`、`process-completed`、`process-failed`、`process-cancelled`、`process-unknown`、`task-waiting-process`、`task-woken`、`process-results-injected`。
+
+### 12.3 与计划的三点偏差
+
+1. **唤醒用轮询而不是事件回调**：编排器按 `processObservationIntervalMs`（默认 5s）扫描 `waiting_process` 任务。`JobRegistry.onSettled` 已经提供了「终态落库后」的钩子，统一唤醒器留给 P3-D；当前实现能在进程退出后 5s 内推进，且重启后行为一致。
+2. **结果注入方式**：唤醒时不重放 checkpoint，而是把进程结果写成一条 task transcript 的 user 消息并清空 `checkpointId`，让下一次 turn 真正重新推理。原因是 checkpoint 可能停在 `after_llm`，直接回放会把「模型已经说完」当成结论。
+3. **spawn 前崩溃按 `unknown` 处理**：计划测试矩阵写的是「任务可重试」，但崩溃点可能落在 `spawn()` 与「写 pid」之间，两者不可区分。按计划 §2.2 的边界（「无法证明安全恢复时进入 `blocked`，不能静默重跑」）保守处理，等人工显式恢复。
+
+### 12.4 验收
+
+```text
+pnpm -r typecheck                        passed（domain/cli/server/web/desktop）
+pnpm --filter @plain-agent/domain test:process   passed（memory + sqlite 各 8 组，含真实子进程）
+pnpm --filter @plain-agent/domain test:tasks     passed
+pnpm --filter @plain-agent/domain test:jobs      passed
+pnpm --filter @plain-agent/domain test:logfile   passed
+pnpm --filter @plain-agent/domain test:loop      passed
+pnpm --filter @plain-agent/domain test:subagent  passed（33）
+```
+
+### 12.5 仍未实现
+
+- P3-C：审批与 `ask_question` 的 `waiting_user` 持久化；
+- P3-D：统一事件唤醒器（把当前轮询换成事件驱动，并覆盖 `child_completed` / `approval_*`）；
+- P3-E：Desktop 任务 UI、Server 任务 API、CLI `task` 子命令；
+- P3-F：Cron / Heartbeat。
+
+另外，`waiting_process` 目前只由「编排器 turn 结束」触发；如果模型在同一次 turn 里持续等待后台进程而不是结束 turn，仍会走原有的 `job_output` 轮询语义，这一层留给 P3-D 统一。

@@ -19,6 +19,7 @@
     "test:compression": "pnpm --filter @plain-agent/domain test:compression",
     "test:subagent": "pnpm --filter @plain-agent/domain test:subagent",
     "test:tasks": "pnpm --filter @plain-agent/domain test:tasks",
+    "test:process": "pnpm --filter @plain-agent/domain test:process",
     "test:subagent:e2e": "pnpm --filter @plain-agent/domain test:subagent:e2e"
   },
   "keywords": [

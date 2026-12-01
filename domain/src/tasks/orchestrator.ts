@@ -13,6 +13,13 @@ import {
   type VerificationFlowDeps,
 } from './verification-flow';
 import { runVerificationCheck, type VerificationCheckRunner } from './verification-runner';
+import { observeTaskProcesses } from './process-tracker';
+import { formatProcessResults } from './processes';
+import type { TaskProcessRecord } from './processes';
+
+/** waiting_process 期间返回给调用方的占位文本（不是任务结果）。 */
+const WAITING_PROCESS_TEXT =
+  '任务已转入 waiting_process：后台进程仍在运行，完成后会自动唤醒并继续。';
 
 export interface TaskOrchestratorConfig {
   taskStore: TaskStore;
@@ -28,6 +35,13 @@ export interface TaskOrchestratorConfig {
   verificationLogRoot?: string;
   /** Injectable check runner (tests / custom hosts); defaults to the built-in runner. */
   verificationRunner?: VerificationCheckRunner;
+  /**
+   * P3-B：等待后台进程时的探测间隔（默认 5s）。
+   * 进程退出会写 terminal record，这里只负责把它变成「唤醒」。
+   */
+  processObservationIntervalMs?: number;
+  /** P3-B：判定 unknown 前的宽限窗口，吸收「已退出但 terminal 尚未落库」的瞬间。 */
+  processGraceMs?: number;
   createAgent: (sessionId: string) => PlainAgent;
   prepareAgent?: (agent: PlainAgent, sessionId: string, taskId: string) => Promise<void>;
 }
@@ -74,6 +88,10 @@ export class TaskOrchestrator extends EventEmitter {
   private readonly activeVerifications = new Map<string, AbortController>();
   private readonly renewTimers = new Map<string, ReturnType<typeof setInterval>>();
   private recoveryTimer?: ReturnType<typeof setTimeout>;
+  /** P3-B：等待后台进程时的探测定时器 */
+  private processTimer?: ReturnType<typeof setTimeout>;
+  /** 避免同一个任务被并发探测/唤醒 */
+  private readonly observing = new Set<string>();
 
   constructor(private readonly config: TaskOrchestratorConfig) {
     super();
@@ -154,6 +172,12 @@ export class TaskOrchestrator extends EventEmitter {
     if (TERMINAL.has(task.status)) {
       return this.resultText(task);
     }
+    if (task.status === 'waiting_process') {
+      // 等待中的任务只能由进程观察推进；直接 claim 会重复执行副作用命令。
+      await this.observeTaskProcessWait(taskId);
+      const latest = await this.config.taskStore.getTask(taskId);
+      return latest ? this.resultText(latest) : '';
+    }
 
     const current = this.active.get(taskId);
     if (current) return current;
@@ -192,6 +216,12 @@ export class TaskOrchestrator extends EventEmitter {
 
     const results = await Promise.allSettled(roots.map(async task => {
       try {
+        if (task.status === 'waiting_process') {
+          // P3-B：等待中的任务只能由「进程观察」推进，
+          // 绝不重新 claim（否则会重复执行副作用命令）。
+          const outcome = await this.observeTaskProcessWait(task.id);
+          return outcome === 'blocked' ? 'blocked' as const : 'started' as const;
+        }
         if (task.status === 'verifying') {
           // A live lease means another worker is still verifying; the scheduled
           // lease recovery will pick it up once it expires.
@@ -206,12 +236,10 @@ export class TaskOrchestrator extends EventEmitter {
 
         const tree = await this.config.taskStore.recoverTaskTree(task.rootId);
         const waitingChild = tree.find(member => member.status === 'waiting_child');
-        if (waitingChild || !recoverable.has(task.id)) {
+        if (waitingChild) {
           // P2 will use the checkpoint to resume the parent at the child-wait boundary.
           // Re-running the original prompt here could create duplicate children.
-          const reason = waitingChild
-            ? 'waiting-child-requires-checkpoint'
-            : 'waiting-process-requires-external-wakeup';
+          const reason = 'waiting-child-requires-checkpoint';
           const changed = await this.config.taskStore.updateTaskStatus(task.id, 'blocked', {
             error: `Task recovery deferred: ${reason}`,
           });
@@ -220,6 +248,14 @@ export class TaskOrchestrator extends EventEmitter {
             changed,
           });
           return 'blocked' as const;
+        }
+        if (!recoverable.has(task.id)) {
+          // 租约还有效：说明另一个 worker 正在跑，本轮不接管。
+          await this.appendTaskEvent(task.id, 'task-recovery-deferred', {
+            reason: 'lease-still-valid',
+            changed: false,
+          });
+          return 'deferred' as const;
         }
         await this.appendTaskEvent(task.id, 'task-recovery-started', {
           rootId: task.rootId,
@@ -242,6 +278,9 @@ export class TaskOrchestrator extends EventEmitter {
       }
     }
     this.scheduleLeaseRecovery();
+    if (roots.some(task => task.status === 'waiting_process')) {
+      this.scheduleProcessObservation();
+    }
     return { expired, started, failed, blocked };
   }
 
@@ -301,6 +340,10 @@ export class TaskOrchestrator extends EventEmitter {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = undefined;
     }
+    if (this.processTimer) {
+      clearTimeout(this.processTimer);
+      this.processTimer = undefined;
+    }
   }
 
   async getTask(taskId: string): Promise<TaskRecord | null> {
@@ -355,10 +398,146 @@ export class TaskOrchestrator extends EventEmitter {
     };
   }
 
+  /**
+   * turn 结束时若还有 open 进程，把任务停到 waiting_process：
+   * 释放租约（不占着 lease 空转），保留 attempt 与 checkpoint。
+   */
+  private async parkIfWaitingProcesses(taskId: string, attempt: number): Promise<boolean> {
+    const open = await this.config.taskStore.listOpenProcesses(taskId);
+    if (open.length === 0) return false;
+    const parked = await this.config.taskStore.parkAttempt(
+      taskId,
+      this.workerId,
+      attempt,
+      'waiting-for-background-process',
+    );
+    if (!parked) return false;
+    await this.appendTaskEvent(taskId, 'process-observed', {
+      reason: 'background-process-running',
+      open: open.map(record => record.callId),
+    });
+    this.scheduleProcessObservation();
+    return true;
+  }
+
+  /**
+   * 观察一个 waiting_process 任务，决定「继续等 / 唤醒 / 阻塞」。
+   * 只有全部进程都有可信终态时才唤醒；任何一个状态未知都按 blocked 处理。
+   */
+  private async observeTaskProcessWait(
+    taskId: string,
+  ): Promise<'waiting' | 'resumed' | 'blocked'> {
+    if (this.observing.has(taskId)) return 'waiting';
+    this.observing.add(taskId);
+    try {
+      const records = await this.config.taskStore.listProcesses(taskId);
+      const previous = await this.config.taskStore.getTask(taskId);
+      if (previous && !['waiting_process', 'running'].includes(previous.status)) {
+        return 'waiting';
+      }
+      const observation = observeTaskProcesses(records, Date.now(), {
+        graceMs: this.config.processGraceMs,
+      });
+
+      if (observation.state === 'waiting') {
+        await this.appendTaskEvent(taskId, 'process-observed', {
+          reason: observation.reason,
+          open: observation.open.map(record => record.callId),
+        });
+        this.scheduleProcessObservation();
+        return 'waiting';
+      }
+
+      if (observation.state === 'unknown') {
+        const reason = `process-state-unknown: ${observation.reason}`;
+        await this.appendTaskEvent(taskId, 'process-unknown', {
+          reason,
+          callIds: observation.unknown.map(record => record.callId),
+        });
+        const changed = await this.config.taskStore.updateTaskStatus(taskId, 'blocked', {
+          error: reason,
+        });
+        return changed ? 'blocked' : 'waiting';
+      }
+
+      // 没有 open 进程，但有 unknown 时上面已经返回；这里可以安全唤醒。
+      const wake = await this.config.taskStore.wakeProcessWait(taskId, this.workerId);
+      if (!wake) return 'waiting';
+      await this.injectProcessResults(wake.task, wake.records);
+      try {
+        await this.execute(taskId, undefined, true, wake.task.attempt);
+      } catch (error) {
+        this.emit('task-error', { taskId, error });
+      }
+      return 'resumed';
+    } finally {
+      this.observing.delete(taskId);
+    }
+  }
+
+  /**
+   * 把已经 settle 的进程结果注入 task transcript，并清掉 checkpoint：
+   * 唤醒后必须重新推理，而不是回放「模型已经说完」的旧回答。
+   */
+  private async injectProcessResults(
+    task: TaskRecord,
+    records: TaskProcessRecord[],
+  ): Promise<void> {
+    if (records.length === 0) return;
+    const text = formatProcessResults(records);
+    try {
+      await this.config.sessionStorage?.saveMessage(
+        task.sessionId,
+        { role: 'user', content: text },
+        task.id,
+      );
+    } catch (error) {
+      this.emit('task-error', { taskId: task.id, error });
+    }
+    await this.config.taskStore.updateTask(task.id, { checkpointId: undefined });
+    await this.appendTaskEvent(task.id, 'process-results-injected', {
+      count: records.length,
+      callIds: records.map(record => record.callId),
+      attempt: records[0]?.attempt,
+    });
+  }
+
+  private scheduleProcessObservation(): void {
+    if (this.processTimer) return;
+    const interval = this.config.processObservationIntervalMs ?? 5_000;
+    this.processTimer = setTimeout(() => {
+      this.processTimer = undefined;
+      void this.observeWaitingProcesses().catch(error => this.emit('task-error', { error }));
+    }, interval);
+    const maybeUnref = this.processTimer as ReturnType<typeof setTimeout> & { unref?: () => void };
+    maybeUnref.unref?.();
+  }
+
+  /** 扫描所有 waiting_process 任务，逐个决定 wait / wake / block。 */
+  async observeWaitingProcesses(): Promise<{ waiting: number; resumed: number; blocked: number }> {
+    const tasks = await this.config.taskStore.listTasks({ status: 'waiting_process' });
+    let waiting = 0;
+    let resumed = 0;
+    let blocked = 0;
+    for (const task of tasks) {
+      if (this.active.has(task.id)) {
+        waiting++;
+        continue;
+      }
+      const outcome = await this.observeTaskProcessWait(task.id);
+      if (outcome === 'resumed') resumed++;
+      else if (outcome === 'blocked') blocked++;
+      else waiting++;
+    }
+    if (waiting > 0) this.scheduleProcessObservation();
+    return { waiting, resumed, blocked };
+  }
+
   private async execute(
     taskId: string,
     preferredAgent: PlainAgent | undefined,
     recovering: boolean,
+    adoptedAttempt?: number,
   ): Promise<string> {
     let agent = preferredAgent;
     let shouldPrepare = recovering;
@@ -369,7 +548,23 @@ export class TaskOrchestrator extends EventEmitter {
       if (task.status === 'cancelled') throw abortError(`Task ${taskId} was cancelled`);
       if (TERMINAL.has(task.status)) return this.resultText(task);
 
-      const claimed = await this.config.taskStore.claimTask(taskId, this.workerId);
+      // 唤醒路径（waiting_process -> running）已经接管了租约，
+      // 不能再走 claimTask：那会把同一次执行算成新的 attempt。
+      let claimed: TaskRecord | null;
+      if (adoptedAttempt !== undefined) {
+        const adopted = await this.config.taskStore.getTask(taskId);
+        claimed = adopted &&
+          adopted.status === 'running' &&
+          adopted.leaseOwner === this.workerId &&
+          adopted.attempt === adoptedAttempt &&
+          adopted.leaseUntil !== undefined &&
+          adopted.leaseUntil > Date.now()
+          ? adopted
+          : null;
+        adoptedAttempt = undefined;
+      } else {
+        claimed = await this.config.taskStore.claimTask(taskId, this.workerId);
+      }
       if (!claimed) {
         const current = await this.config.taskStore.getTask(taskId);
         if (current?.status === 'completed') return this.resultText(current);
@@ -496,6 +691,12 @@ export class TaskOrchestrator extends EventEmitter {
         }
         if (this.activeAttempts.get(taskId) !== claimed.attempt) {
           throw leaseLostError(taskId, claimed.attempt);
+        }
+        // P3-B：turn 结束时若还有后台进程在跑，任务转入 waiting_process，
+        // 释放租约等待进程观察唤醒，而不是把「模型说完了」直接当作完成。
+        if (await this.parkIfWaitingProcesses(taskId, claimed.attempt)) {
+          this.emit('task-waiting', { taskId, reason: 'background-process' });
+          return WAITING_PROCESS_TEXT;
         }
         const result = {
           output,

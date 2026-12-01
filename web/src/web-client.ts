@@ -109,7 +109,6 @@ export class WebClient implements AgentClient {
   // 注意：这些接口目前服务端可能没有实现，需要后续添加
 
   async getSettings(): Promise<AppSettings> {
-    // TODO: 服务端需要添加 /api/settings 端点
     return this.fetch('/api/settings');
   }
 

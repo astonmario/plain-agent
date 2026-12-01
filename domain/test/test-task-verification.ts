@@ -571,7 +571,8 @@ async function main(): Promise<void> {
     await testGitDiffCheck();
     console.log('task verification tests passed');
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    // Windows 上验证进程可能尚未完全释放临时目录句柄，重试后仍失败也不影响用例结论
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 }
 

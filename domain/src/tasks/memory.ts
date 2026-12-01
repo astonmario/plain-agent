@@ -34,11 +34,15 @@ import type {
 } from './workers';
 import { isWorkerAlive } from './workers';
 import type { SpanRecord } from '../runtime/trace';
+import type { LLMCallRecord } from './llm-calls';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 
 /** 内存 span 上界：超出后丢弃最旧的 */
 const MEMORY_SPAN_LIMIT = 20_000;
+
+/** 内存 LLM 调用记录上界：回放素材同样需要上界，避免长跑进程无界增长 */
+const MEMORY_LLM_CALL_LIMIT = 2_000;
 
 const CLAIMABLE: ReadonlySet<TaskStatus> = new Set([
   'queued',
@@ -68,6 +72,7 @@ export class MemoryTaskStore implements TaskStore {
   private wakeups = new Map<string, TaskWakeupRecord>();
   private workers = new Map<string, WorkerRecord>();
   private spans: SpanRecord[] = [];
+  private llmCalls: LLMCallRecord[] = [];
   private nextSeq = 1;
 
   async createTask(task: TaskRecord): Promise<void> {
@@ -1397,6 +1402,25 @@ export class MemoryTaskStore implements TaskStore {
       .map(clone);
   }
 
+  async saveLLMCall(call: LLMCallRecord): Promise<void> {
+    this.llmCalls.push(clone(call));
+    if (this.llmCalls.length > MEMORY_LLM_CALL_LIMIT) {
+      this.llmCalls.splice(0, this.llmCalls.length - MEMORY_LLM_CALL_LIMIT);
+    }
+  }
+
+  async listLLMCalls(
+    filter: { taskId?: string; traceId?: string; limit?: number } = {},
+  ): Promise<LLMCallRecord[]> {
+    const limit = Math.max(1, filter.limit ?? 200);
+    return this.llmCalls
+      .filter(call => !filter.taskId || call.taskId === filter.taskId)
+      .filter(call => !filter.traceId || call.traceId === filter.traceId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(-limit)
+      .map(clone);
+  }
+
   async deleteTasksBySession(sessionId: string): Promise<void> {
     const rootIds = new Set(
       [...this.tasks.values()]
@@ -1425,6 +1449,7 @@ export class MemoryTaskStore implements TaskStore {
       }
     }
     this.spans = this.spans.filter(span => span.sessionId !== sessionId);
+    this.llmCalls = this.llmCalls.filter(call => call.sessionId !== sessionId);
   }
 
   clear(): void {
@@ -1436,6 +1461,7 @@ export class MemoryTaskStore implements TaskStore {
     this.approvals.clear();
     this.wakeups.clear();
     this.spans = [];
+    this.llmCalls = [];
     this.nextSeq = 1;
   }
 }

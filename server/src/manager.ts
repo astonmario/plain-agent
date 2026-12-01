@@ -24,6 +24,9 @@ import type {
   TaskRecord,
   TaskStore,
   TaskVerificationRecord,
+  LLMCallRecord,
+  ReplayResult,
+  ReplayToolMode,
 } from '@plain-agent/domain';
 import { RuntimeHost, TaskOrchestrator, submitInteractionAnswer, metrics } from '@plain-agent/domain';
 import { TaskStoreQueue, WorkerPool, WorkerRegistry } from '@plain-agent/domain';
@@ -373,6 +376,20 @@ export class AgentManager {
   /** 任务的 span 时间线（P3 trace 查询）；按开始时间升序 */
   listSpans(taskId: string): Promise<SpanRecord[]> {
     return this.taskStore.listSpans({ taskId });
+  }
+
+  /** 任务的 LLM 调用记录（P3 回放素材）；按发生顺序 */
+  listLLMCalls(taskId: string): Promise<LLMCallRecord[]> {
+    return this.taskStore.listLLMCalls({ taskId });
+  }
+
+  /** 回放任务并返回轨迹；只读记录，不改任务状态、不写库 */
+  async replayTask(taskId: string, mode: ReplayToolMode): Promise<ReplayResult | null> {
+    const task = await this.taskStore.getTask(taskId);
+    if (!task) return null;
+    const agent = this.host.getOrCreateAgent(task.sessionId);
+    if (!agent.replay) throw new Error('当前 Runtime 不支持回放');
+    return agent.replay(taskId, { mode });
   }
 
   /**

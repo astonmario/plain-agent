@@ -389,6 +389,29 @@ export function buildApp(deps: AppDeps): Hono {
     return c.json({ spans });
   });
 
+  // 任务的 LLM 调用记录（P3 回放素材）
+  app.get('/api/tasks/:taskId/llm-calls', async (c) => {
+    const calls = await manager.listLLMCalls(c.req.param('taskId'));
+    return c.json({ calls });
+  });
+
+  // 回放：只读记录重跑一次，返回逐步轨迹与差异；不修改任务状态
+  app.post('/api/tasks/:taskId/replay', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const mode = body?.mode ?? 're-execute';
+    if (mode !== 're-execute' && mode !== 'mock') {
+      return c.json({ error: 'mode 必须是 re-execute 或 mock' }, 400);
+    }
+    try {
+      const result = await manager.replayTask(c.req.param('taskId'), mode);
+      return result ? c.json(result) : c.json({ error: 'Task not found' }, 404);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log('warn', 'task replay failed', { taskId: c.req.param('taskId'), mode, error: message });
+      return c.json({ error: message }, 400);
+    }
+  });
+
   app.post('/api/tasks/:taskId/cancel', async (c) => {
     const ok = await manager.cancelTask(c.req.param('taskId'));
     return c.json({ ok });

@@ -39,7 +39,8 @@ import type {
   ChatMessage,
   SessionStorage,
   ToolContext,
-  PermissionContext
+  PermissionContext,
+  AgentLoopResult,
 } from './types';
 import type { TaskCheckpoint, TaskStore } from './tasks';
 import { isVerificationRequired } from './tasks/verification';
@@ -47,6 +48,13 @@ import type { TaskVerificationPolicy } from './tasks/verification';
 import type { AgentRuntime } from './runtime/types';
 import { stampEvent } from './runtime/event-meta';
 import { Tracer } from './runtime/trace';
+import { ReplaySession, describeToolCall } from './runtime/replay';
+import type {
+  ReplayOptions,
+  ReplayResult,
+  ReplayToolCallStep,
+  ReplayToolMode,
+} from './runtime/replay';
 import type { SpanStatus } from './runtime/trace';
 import { PathGuard } from './tools/path-guard';
 import { createSandboxExecutor, sandboxPolicyFor, toPathPolicy } from './executor';
@@ -78,6 +86,12 @@ interface TaskExecutionContext {
   messages: ChatMessage[];
   iteration: number;
   checkpointId?: string;
+}
+
+/** 两个调用序列是否完全一致（顺序敏感） */
+function sameSequence(expected: readonly string[], actual: readonly string[]): boolean {
+  if (expected.length !== actual.length) return false;
+  return expected.every((item, index) => item === actual[index]);
 }
 
 export class PlainAgent extends EventEmitter implements AgentRuntime {
@@ -637,6 +651,100 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       // 清理该任务的控制器（无论成功、失败还是取消）
       this.taskControllers.delete(id);
     }
+  }
+
+  /**
+   * 回放指定任务的 LLM 调用记录（P3）。
+   *
+   * 以记录里的第一次请求为起点重跑同一个 ReAct 循环：模型响应全部来自记录，
+   * 工具按 mode 决定真跑还是用记录结果。回放不写库、不改任务状态、不产 span，
+   * 因此可以反复执行并对比两次轨迹。
+   */
+  async replay(taskId: string, options: ReplayOptions = {}): Promise<ReplayResult> {
+    const store = this.getTaskStore();
+    if (!store) throw new Error('回放需要 TaskStore：当前 Runtime 未启用持久化');
+
+    const mode: ReplayToolMode = options.mode ?? 're-execute';
+    const records = await store.listLLMCalls({ taskId, limit: 1000 });
+    if (records.length === 0) {
+      throw new Error(`任务 ${taskId} 没有 LLM 调用记录，无法回放`);
+    }
+
+    const task = await store.getTask(taskId);
+    const prompt = task?.prompt ?? '';
+    const session = new ReplaySession(records, mode);
+    const abortController = new AbortController();
+    const workspaceRoot = this.currentWorkspaceRoot();
+    const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
+    const toolCalls: ReplayToolCallStep[] = [];
+    const startedAt = Date.now();
+
+    // 回放上下文：不挂 taskStore（不写库）、不挂 tracer（不污染任务 span）、
+    // 不挂权限检查（记录里的工具调用在原始执行时已授权）。
+    const ctx: ToolContext = {
+      signal: abortController.signal,
+      sessionId: this.sessionId,
+      taskId,
+      emitEvent: () => {
+        // 回放不对外发事件：轨迹由 ReplayResult 返回
+      },
+      exemptToolResult: (callId) => this.historyManager.exemptToolResult(callId),
+      jobs: this.jobService.registry,
+      skills: discoverSkills(process.cwd()),
+      subagentRuntime: this.subagentRuntime,
+      workspaceRoot,
+      pathGuard: this.createPathGuard(sandbox),
+      sandbox,
+      executor: await this.resolveExecutor(sandbox),
+      postEdit: this.config.postEdit,
+    };
+
+    const loopResult: AgentLoopResult = await agentLoop(
+      prompt,
+      // 起点直接用记录里的第一次请求：system prompt、历史与用户输入都在里面
+      records[0].messages.map((message) => ({ ...message })),
+      ctx,
+      this.config.tools,
+      this.config.llm,
+      options.maxIterations ?? this.config.maxIterations ?? 150,
+      {
+        appendTaskPrompt: false,
+        recordLLMCalls: false,
+        llmStream: session.llmStream,
+        toolMock: mode === 'mock'
+          ? (callId) => session.toolResultFor(callId)
+          : undefined,
+        onToolCallStart: (call, tool, args) => {
+          toolCalls.push({ callId: call.id, tool, args, mocked: mode === 'mock' });
+        },
+      },
+    );
+
+    const expectedToolCalls = session.recordedToolCalls;
+    const actualToolCalls = toolCalls.map((step) => describeToolCall(step.tool, step.args));
+    const diffs = session.diffs.slice();
+    if (!sameSequence(expectedToolCalls, actualToolCalls)) {
+      diffs.push({
+        kind: 'tool-sequence',
+        index: -1,
+        message: '回放的工具调用序列与记录不一致',
+        expected: expectedToolCalls,
+        actual: actualToolCalls,
+      });
+    }
+
+    return {
+      taskId,
+      mode,
+      matched: diffs.length === 0,
+      steps: session.steps,
+      toolCalls,
+      expectedToolCalls,
+      diffs,
+      result: loopResult.result,
+      stopReason: loopResult.stopReason,
+      durationMs: Date.now() - startedAt,
+    };
   }
 
   /**

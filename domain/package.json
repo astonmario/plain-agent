@@ -42,6 +42,7 @@
     "test:executor-contract": "tsx test/test-executor-contract.ts",
     "test:contract": "tsx test/test-runtime-contract.ts",
     "test:trace": "tsx test/test-runtime-trace.ts",
+    "test:replay": "tsx test/test-replay.ts",
     "test:approval": "tsx test/test-task-approval.ts",
     "test:wakeup": "tsx test/test-task-wakeup.ts",
     "test:queue": "tsx test/test-queue-contract.ts",

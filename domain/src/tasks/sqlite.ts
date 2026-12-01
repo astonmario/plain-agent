@@ -35,6 +35,7 @@ import type {
   WorkerRegistration,
 } from './workers';
 import type { SpanRecord } from '../runtime/trace';
+import type { LLMCallRecord } from './llm-calls';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 const CLAIMABLE_STATUSES = ['queued', 'running'] as const;
@@ -135,6 +136,31 @@ export class SQLiteTaskStore implements TaskStore {
         ON spans(trace_id, start);
       CREATE INDEX IF NOT EXISTS idx_spans_task
         ON spans(task_id, start);
+
+      -- P3：LLM 调用记录（回放素材）。同样不做外键，按 session_id 显式清理。
+      CREATE TABLE IF NOT EXISTS llm_calls (
+        id TEXT PRIMARY KEY,
+        trace_id TEXT,
+        task_id TEXT,
+        session_id TEXT,
+        iteration INTEGER,
+        model TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        messages_json TEXT NOT NULL,
+        tools_json TEXT NOT NULL DEFAULT '[]',
+        response_json TEXT NOT NULL,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        duration_ms INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        error TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_llm_calls_task
+        ON llm_calls(task_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_llm_calls_trace
+        ON llm_calls(trace_id, created_at);
 
       CREATE TABLE IF NOT EXISTS task_verifications (
         id TEXT PRIMARY KEY,
@@ -2344,6 +2370,74 @@ export class SQLiteTaskStore implements TaskStore {
     }));
   }
 
+  async saveLLMCall(call: LLMCallRecord): Promise<void> {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO llm_calls
+        (id, trace_id, task_id, session_id, iteration, model, request_hash,
+         messages_json, tools_json, response_json, prompt_tokens, completion_tokens,
+         duration_ms, status, error, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      call.id,
+      call.traceId ?? null,
+      call.taskId ?? null,
+      call.sessionId ?? null,
+      call.iteration ?? null,
+      call.model,
+      call.requestHash,
+      encode(call.messages),
+      encode(call.tools),
+      encode(call.response),
+      call.promptTokens ?? null,
+      call.completionTokens ?? null,
+      call.durationMs,
+      call.status,
+      call.error ?? null,
+      call.createdAt,
+    );
+  }
+
+  async listLLMCalls(
+    filter: { taskId?: string; traceId?: string; limit?: number } = {},
+  ): Promise<LLMCallRecord[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter.traceId) {
+      where.push('trace_id = ?');
+      params.push(filter.traceId);
+    }
+    if (filter.taskId) {
+      where.push('task_id = ?');
+      params.push(filter.taskId);
+    }
+    const limit = Math.max(1, Math.min(filter.limit ?? 200, 1000));
+    // 与 spans 相反：回放必须从头按发生顺序重放，所以取最早 limit 条后升序返回。
+    const rows = this.db.prepare(`
+      SELECT * FROM llm_calls
+      ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY created_at ASC, rowid ASC
+      LIMIT ?
+    `).all(...params, limit) as any[];
+    return rows.map(row => ({
+      id: row.id,
+      traceId: row.trace_id ?? undefined,
+      taskId: row.task_id ?? undefined,
+      sessionId: row.session_id ?? undefined,
+      iteration: row.iteration ?? undefined,
+      model: row.model,
+      requestHash: row.request_hash,
+      messages: JSON.parse(row.messages_json),
+      tools: row.tools_json ? JSON.parse(row.tools_json) : [],
+      response: JSON.parse(row.response_json),
+      promptTokens: row.prompt_tokens ?? undefined,
+      completionTokens: row.completion_tokens ?? undefined,
+      durationMs: row.duration_ms,
+      status: row.status,
+      error: row.error ?? undefined,
+      createdAt: row.created_at,
+    }));
+  }
+
   async deleteTasksBySession(sessionId: string): Promise<void> {
     // 只清理任务 transcript 的锚点；会话级锚点（task_id IS NULL）保留
     this.db.prepare(`
@@ -2356,6 +2450,8 @@ export class SQLiteTaskStore implements TaskStore {
     `).run(sessionId, sessionId);
     // spans 不设外键，按会话显式清理（含该会话下所有任务的 span）
     this.db.prepare('DELETE FROM spans WHERE session_id = ?').run(sessionId);
+    // llm_calls 同理：回放素材随会话删除，不参与任务级联
+    this.db.prepare('DELETE FROM llm_calls WHERE session_id = ?').run(sessionId);
     // task_processes 用显式删除兜底：SQLite 的 FK 级联依赖 PRAGMA foreign_keys，
     // 不能假设连接一定打开了它。
     const rows = this.db.prepare(`

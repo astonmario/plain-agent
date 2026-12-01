@@ -32,6 +32,7 @@
     "test:executor-contract": "pnpm --filter @plain-agent/domain test:executor-contract",
     "test:contract": "pnpm --filter @plain-agent/domain test:contract",
     "test:trace": "pnpm --filter @plain-agent/domain test:trace",
+    "test:replay": "pnpm --filter @plain-agent/domain test:replay",
     "test:queue": "pnpm --filter @plain-agent/domain test:queue",
     "test:workers": "pnpm --filter @plain-agent/domain test:workers",
     "test:pool": "pnpm --filter @plain-agent/domain test:pool",

@@ -25,6 +25,7 @@ import type {
   WorkerRegistration,
 } from './workers';
 import type { SpanRecord } from '../runtime/trace';
+import type { LLMCallRecord } from './llm-calls';
 
 export type TaskTerminalStatus = 'completed' | 'failed' | 'cancelled';
 
@@ -191,6 +192,19 @@ export interface TaskStore {
   saveSpan(span: SpanRecord): Promise<void>;
   /** 读 span（按 start 升序）；不给条件时返回最近的 limit 条 */
   listSpans(filter?: { traceId?: string; taskId?: string; limit?: number }): Promise<SpanRecord[]>;
+
+  /**
+   * P3：写一条 LLM 调用记录（回放素材）。
+   * 与事件/span 分开存：事件记「发生了什么」，span 记「花了多久」，
+   * 这里记「模型当时看到的请求和给出的响应」，只有它足够重建一轮对话。
+   */
+  saveLLMCall(call: LLMCallRecord): Promise<void>;
+  /** 读 LLM 调用记录（按 created_at 升序）；不给条件时返回最近的 limit 条 */
+  listLLMCalls(filter?: {
+    taskId?: string;
+    traceId?: string;
+    limit?: number;
+  }): Promise<LLMCallRecord[]>;
 
   /**
    * running -> verifying（原子）。

@@ -6,6 +6,7 @@ export * from './approvals';
 export * from './wakeup';
 export * from './child-wait';
 export * from './store';
+export * from './llm-calls';
 export * from './queue';
 export * from './workers';
 export * from './worker-pool';

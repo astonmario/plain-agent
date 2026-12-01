@@ -3,8 +3,12 @@
 
  */
 
+import { randomUUID } from 'node:crypto';
 import { streamLLM, ToolCallAccumulator } from './llm';
+import type { StreamChunk } from './llm';
 import { metrics } from './runtime/metrics';
+import { computeLLMRequestHash, snapshotMessages } from './tasks/llm-calls';
+import type { LLMCallRecord } from './tasks/llm-calls';
 import type { Span } from './runtime/trace';
 import type {
   ChatMessage,
@@ -12,7 +16,8 @@ import type {
   ToolContext,
   Tool,
   AgentLoopResult,
-  ToolCall
+  ToolCall,
+  ToolSchema
 } from './types';
 
 const CANCELLED_RESULT = '[已取消]';
@@ -45,6 +50,17 @@ function planBatches(calls: ToolCall[], tools: Tool[]): ToolCall[][] {
   return batches;
 }
 
+/**
+ * 模型流式调用签名。
+ * 回放实现与真实实现同签名，loop 因此只认这个接口，不关心响应来自网络还是记录。
+ */
+export type LLMStreamFn = (
+  config: LLMConfig,
+  messages: ChatMessage[],
+  tools: ToolSchema[],
+  signal?: AbortSignal,
+) => AsyncGenerator<StreamChunk>;
+
 export interface AgentLoopBoundary {
   phase: 'after_llm' | 'after_tools';
   iteration: number;
@@ -63,6 +79,12 @@ export interface AgentLoopOptions {
   pauseOnBudget?: boolean;
   /** Distinguish a resumed turn from the first turn for task events. */
   isResume?: boolean;
+  /** 模型调用实现；缺省走真实 streamLLM，回放时替换为记录流 */
+  llmStream?: LLMStreamFn;
+  /** 是否把每次 LLM 调用写入 TaskStore（回放素材）；缺省 true */
+  recordLLMCalls?: boolean;
+  /** mock 工具结果：返回字符串时跳过真实执行（回放 mock 模式） */
+  toolMock?: (callId: string, toolName: string) => string | undefined;
   onMessage?: (message: ChatMessage) => void | Promise<void>;
   onBoundary?: (boundary: AgentLoopBoundary) => void | Promise<void>;
   onToolCallStart?: (call: ToolCall, toolName: string, args: unknown) => void | Promise<void>;
@@ -149,15 +171,22 @@ export async function agentLoop(
       responseToolCalls = options.resumeToolCalls;
       resumedToolBatch = true;
     } else {
+      const llmStartedAt = Date.now();
+      // 请求快照：记录必须固定「模型当时看到的内容」，不能引用之后还会 push 的数组
+      const requestMessages = snapshotMessages(messages);
+      const toolNames = toolSchemas.map(schema => schema.function.name);
+      const requestHash = computeLLMRequestHash(llmConfig.model, requestMessages, toolNames);
+      let usage: StreamChunk['usage'];
       try {
         // 流式调用 LLM，边接收边发射文本增量
         const accumulator = new ToolCallAccumulator();
+        const streamFn = options.llmStream ?? streamLLM;
         llmSpan = ctx.tracer?.startSpan('llm.call', {
           model: llmConfig.model,
           iteration,
           messages: messages.length,
         });
-        for await (const chunk of streamLLM(llmConfig, messages, toolSchemas, ctx.signal)) {
+        for await (const chunk of streamFn(llmConfig, messages, toolSchemas, ctx.signal)) {
           if (chunk.text) {
             responseContent += chunk.text;
             ctx.emitEvent({
@@ -167,6 +196,8 @@ export async function agentLoop(
             });
           } else if (chunk.toolCall) {
             accumulator.add(chunk);
+          } else if (chunk.usage) {
+            usage = chunk.usage;
           }
         }
 
@@ -175,9 +206,32 @@ export async function agentLoop(
           responseToolCalls = toolCalls as ToolCall[];
         }
         llmSpan?.end({ status: 'ok', attrs: { toolCalls: toolCalls.length } });
+        await persistLLMCall(ctx, options, {
+          iteration,
+          model: llmConfig.model,
+          requestHash,
+          messages: requestMessages,
+          tools: toolNames,
+          response: { content: responseContent, toolCalls: responseToolCalls },
+          usage,
+          durationMs: Date.now() - llmStartedAt,
+          status: 'ok',
+        });
       } catch (error) {
         llmSpan?.end({
           status: error instanceof Error && error.name === 'AbortError' ? 'cancelled' : 'error',
+        });
+        await persistLLMCall(ctx, options, {
+          iteration,
+          model: llmConfig.model,
+          requestHash,
+          messages: requestMessages,
+          tools: toolNames,
+          response: { content: responseContent || null },
+          usage,
+          durationMs: Date.now() - llmStartedAt,
+          status: error instanceof Error && error.name === 'AbortError' ? 'cancelled' : 'error',
+          error,
         });
         // LLM 调用失败
         if (error instanceof Error && error.name === 'AbortError') {
@@ -321,6 +375,58 @@ export async function agentLoop(
 }
 
 /**
+ * 落一条 LLM 调用记录（回放素材）。
+ *
+ * 只在有 TaskStore 时生效：交互式会话没有持久任务，不需要回放。
+ * 记录失败只影响回放能力，不允许打断任务本身。
+ */
+async function persistLLMCall(
+  ctx: ToolContext,
+  options: AgentLoopOptions,
+  input: {
+    iteration: number;
+    model: string;
+    requestHash: string;
+    messages: ChatMessage[];
+    tools: string[];
+    response: LLMCallRecord['response'];
+    usage?: StreamChunk['usage'];
+    durationMs: number;
+    status: LLMCallRecord['status'];
+    error?: unknown;
+  },
+): Promise<void> {
+  const store = ctx.taskStore;
+  if (!store || options.recordLLMCalls === false) return;
+  try {
+    await store.saveLLMCall({
+      id: randomUUID(),
+      traceId: ctx.tracer?.traceId,
+      taskId: ctx.taskId,
+      sessionId: ctx.sessionId,
+      iteration: input.iteration,
+      model: input.model,
+      requestHash: input.requestHash,
+      messages: snapshotMessages(input.messages),
+      tools: input.tools,
+      response: input.response,
+      promptTokens: input.usage?.promptTokens,
+      completionTokens: input.usage?.completionTokens,
+      durationMs: input.durationMs,
+      status: input.status,
+      error: input.error instanceof Error
+        ? input.error.message
+        : input.error === undefined
+          ? undefined
+          : String(input.error),
+      createdAt: Date.now(),
+    });
+  } catch {
+    // 记录失败不影响任务；回放时缺一条会有告警
+  }
+}
+
+/**
  * 执行单个工具调用
  */
 async function executeToolCall(
@@ -337,10 +443,10 @@ async function executeToolCall(
     callId,
   });
 
-  /** 工具结局：ok / error（工具异常或参数错误）/ denied（权限拒绝）/ cancelled（中断） */
+  /** 工具结局：ok / error（工具异常或参数错误）/ denied（权限拒绝）/ cancelled（中断）/ mock（回放用记录结果） */
   const emitResult = (tool: string, result: string, status = 'ok'): string => {
     span?.end({
-      status: status === 'cancelled' ? 'cancelled' : status === 'ok' ? 'ok' : 'error',
+      status: status === 'cancelled' ? 'cancelled' : status === 'ok' || status === 'mock' ? 'ok' : 'error',
       attrs: { outcome: status },
     });
     metrics.inc('tool_calls_total', '工具调用次数', { tool, status });
@@ -370,6 +476,24 @@ async function executeToolCall(
     args = JSON.parse(call.function.arguments);
   } catch (error) {
     return emitResult(tool.name, `参数解析失败: ${call.function.arguments}`, 'error');
+  }
+
+  // 回放 mock 模式：不执行工具，直接用记录下来的结果（不再产生副作用）
+  if (options.toolMock) {
+    const mocked = options.toolMock(call.id, tool.name);
+    if (mocked !== undefined) {
+      ctx.emitEvent({
+        type: 'tool_start',
+        tool: tool.name,
+        args,
+        callId,
+        spanId: span?.id,
+        timestamp: Date.now(),
+      });
+      await options.onToolCallStart?.(call, tool.name, args);
+      await options.onToolCallComplete?.(call, tool.name, mocked);
+      return emitResult(tool.name, mocked, 'mock');
+    }
   }
 
   // 权限检查

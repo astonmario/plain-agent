@@ -120,6 +120,16 @@ export {
 } from './runtime';
 export type { SpanRecord, SpanSink, SpanStatus, TracerOptions } from './runtime';
 export type { RuntimeHostOptions, RuntimeEvent, StreamFrame } from './runtime';
+export { ReplayError, ReplaySession, describeToolCall } from './runtime';
+export type {
+  ReplayDiff,
+  ReplayDiffKind,
+  ReplayOptions,
+  ReplayResult,
+  ReplayStep,
+  ReplayToolCallStep,
+  ReplayToolMode,
+} from './runtime';
 export { PathGuard, PathViolationError } from './tools/path-guard';
 export type { PathPolicy } from './tools/path-guard';
 export {
@@ -178,7 +188,10 @@ export {
   isWorkerAlive,
   ChildWaitRequiredError,
   isChildWaitRequiredError,
+  computeLLMRequestHash,
+  snapshotMessages,
 } from './tasks';
+export type { LLMCallRecord, LLMCallResponse } from './tasks';
 export {
   discoverProjectChecks,
   clearProjectChecksCache,

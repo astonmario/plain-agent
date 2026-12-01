@@ -1,4 +1,5 @@
 import type { AgentEvent, ChatMessage } from '../types';
+import type { ReplayOptions, ReplayResult } from './replay';
 
 /**
  * Runtime 的最小接口：适配器只依赖这些能力，不直接碰 Agent 内部。
@@ -23,6 +24,11 @@ export interface AgentRuntime {
   compressHistory?(quick?: boolean): Promise<void>;
   /** 历史用量（可选） */
   getHistoryUsage?(useCompressed?: boolean): unknown;
+  /**
+   * 用 llm_calls 记录回放指定任务（可选）。
+   * 只产出轨迹与差异，不修改任务状态、不写持久化数据。
+   */
+  replay?(taskId: string, options?: ReplayOptions): Promise<ReplayResult>;
   /** 释放资源 */
   destroy(): void;
 }

@@ -15,3 +15,13 @@ export {
   parseTraceparent,
 } from './trace';
 export type { SpanRecord, SpanSink, SpanStatus, TracerOptions } from './trace';
+export { ReplayError, ReplaySession, describeToolCall } from './replay';
+export type {
+  ReplayDiff,
+  ReplayDiffKind,
+  ReplayOptions,
+  ReplayResult,
+  ReplayStep,
+  ReplayToolCallStep,
+  ReplayToolMode,
+} from './replay';

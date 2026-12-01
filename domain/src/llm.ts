@@ -30,6 +30,11 @@ export interface StreamChunk {
     argsDelta?: string;
   };
   finishReason?: string;
+  /**
+   * provider 在流里带回的用量（只有设置了 stream_options.include_usage 才会出现）。
+   * 单独一个 chunk 交给调用方落记录，不参与文本/工具累加。
+   */
+  usage?: { promptTokens?: number; completionTokens?: number };
 }
 
 // ============ 错误处理 ============
@@ -217,7 +222,18 @@ export async function* streamLLM(
         try {
           const json = JSON.parse(payload);
           // 部分 provider（如设置了 stream_options.include_usage）会在最后一块带回用量
-          if (json.usage) recordUsage(config.model, json.usage);
+          if (json.usage) {
+            recordUsage(config.model, json.usage);
+            const rawUsage = json.usage as Record<string, unknown>;
+            const promptTokens = Number(rawUsage.prompt_tokens);
+            const completionTokens = Number(rawUsage.completion_tokens);
+            yield {
+              usage: {
+                promptTokens: Number.isFinite(promptTokens) ? promptTokens : undefined,
+                completionTokens: Number.isFinite(completionTokens) ? completionTokens : undefined,
+              },
+            };
+          }
           const delta = json.choices?.[0]?.delta;
 
           if (!delta) continue;

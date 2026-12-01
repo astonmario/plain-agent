@@ -28,7 +28,12 @@ export class SQLiteStorage implements SessionStorage {
 
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA foreign_keys = ON;');
-    // 多 worker 共库时写锁会竞争；给够等待时间，避免直接抛 SQLITE_BUSY。
+    // WAL：读不阻塞写、写不阻塞读，多 worker 共库时不再因写事务阻塞任务查询。
+    // 代价是同目录会生成 -wal/-shm 文件，且要求数据库位于本地磁盘（网络盘不支持共享内存）。
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    // WAL 下 NORMAL 是推荐档：崩溃不会损坏库，最多丢最后几个已提交事务；FULL 会显著拖慢写入。
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    // WAL 只解决读写互斥，写-写仍然只有一个写者；保留等待时间避免直接抛 SQLITE_BUSY。
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initTables();
   }

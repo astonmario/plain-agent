@@ -11,6 +11,7 @@
     "start": "tsx src/cli.tsx",
     "test:smoke": "tsx test/smoke-tui.tsx",
     "test:integration": "tsx test/integration-tui.tsx",
+    "test:task": "tsx test/task-command.ts",
     "test": "pnpm run typecheck && pnpm run test:smoke && pnpm run test:integration"
   },
   "dependencies": {

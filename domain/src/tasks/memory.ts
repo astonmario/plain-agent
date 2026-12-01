@@ -8,7 +8,25 @@ import type {
   VerificationStatus,
 } from './verification';
 import { canTransition, normalizeTaskStatus } from './transitions';
-import type { TaskStore, TaskTerminalStatus } from './store';
+import type { ProcessWakeResult, TaskStore, TaskTerminalStatus } from './store';
+import type {
+  SettleProcessInput,
+  TaskProcessIntent,
+  TaskProcessRecord,
+  TaskProcessStatus,
+} from './processes';
+import { isOpenProcessStatus, processFingerprint } from './processes';
+import type {
+  ApprovalDecision,
+  TaskApprovalRecord,
+  TaskApprovalRequest,
+} from './approvals';
+import { approvalExpiresAt, isPendingApproval, newApprovalId } from './approvals';
+import type {
+  TaskWakeupInput,
+  TaskWakeupRecord,
+} from './wakeup';
+import { newWakeupId, wakeupPriority } from './wakeup';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 
@@ -32,6 +50,9 @@ export class MemoryTaskStore implements TaskStore {
   private events = new Map<string, TaskEventRecord[]>();
   private checkpoints = new Map<string, TaskCheckpoint>();
   private verifications = new Map<string, TaskVerificationRecord>();
+  private processes = new Map<string, TaskProcessRecord>();
+  private approvals = new Map<string, TaskApprovalRecord>();
+  private wakeups = new Map<string, TaskWakeupRecord>();
   private nextSeq = 1;
 
   async createTask(task: TaskRecord): Promise<void> {
@@ -699,6 +720,496 @@ export class MemoryTaskStore implements TaskStore {
     );
   }
 
+  async parkAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason: string,
+  ): Promise<boolean> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'running') return false;
+    if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
+    task.status = 'waiting_process';
+    task.leaseOwner = undefined;
+    task.leaseUntil = undefined;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'running',
+      to: 'waiting_process',
+    });
+    await this.appendEvent(taskId, 'task-waiting-process', { attempt, reason });
+    return true;
+  }
+
+  async wakeProcessWait(taskId: string, workerId: string): Promise<ProcessWakeResult | null> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'waiting_process') return null;
+    if (task.leaseUntil !== undefined && task.leaseUntil > now) return null;
+
+    const open = [...this.processes.values()].some(
+      record => record.taskId === taskId && isOpenProcessStatus(record.status),
+    );
+    if (open) return null;
+
+    const records = [...this.processes.values()]
+      .filter(record => record.taskId === taskId && record.consumedAt === undefined)
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(clone);
+
+    task.status = 'running';
+    task.leaseOwner = workerId;
+    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.updatedAt = now;
+    for (const record of records) {
+      const stored = this.processes.get(record.id);
+      if (stored) stored.consumedAt = now;
+    }
+
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'waiting_process',
+      to: 'running',
+    });
+    await this.appendEvent(taskId, 'task-woken', {
+      attempt: task.attempt,
+      reason: 'process-completed',
+      processes: records.map(record => ({
+        callId: record.callId,
+        status: record.status,
+        exitCode: record.exitCode ?? null,
+      })),
+    });
+    return {
+      task: clone(task),
+      records: records.map(record => ({ ...record, consumedAt: now })),
+    };
+  }
+
+  async createProcess(intent: TaskProcessIntent): Promise<TaskProcessRecord> {
+    const existing = [...this.processes.values()].find(
+      record =>
+        record.taskId === intent.taskId &&
+        record.attempt === intent.attempt &&
+        record.callId === intent.callId,
+    );
+    if (existing) return clone(existing);
+
+    const now = Date.now();
+    const record: TaskProcessRecord = {
+      id: intent.id ?? randomUUID(),
+      taskId: intent.taskId,
+      attempt: intent.attempt,
+      callId: intent.callId,
+      command: intent.command,
+      cwd: intent.cwd,
+      pid: intent.pid,
+      logPath: intent.logPath,
+      status: 'starting',
+      fingerprint: processFingerprint(intent.command, intent.cwd),
+      startedAt: intent.startedAt ?? now,
+      lastObservedAt: now,
+    };
+    this.processes.set(record.id, record);
+    await this.appendEvent(intent.taskId, 'process-intent', {
+      processId: record.id,
+      callId: record.callId,
+      attempt: record.attempt,
+      command: record.command,
+    });
+    return clone(record);
+  }
+
+  async markProcessRunning(
+    processId: string,
+    pid: number | undefined,
+    patch: { logPath?: string; outputTail?: string } = {},
+  ): Promise<boolean> {
+    const record = this.processes.get(processId);
+    if (!record || record.status !== 'starting') return false;
+    record.status = 'running';
+    if (pid !== undefined) record.pid = pid;
+    if (patch.logPath !== undefined) record.logPath = patch.logPath;
+    if (patch.outputTail !== undefined) record.outputTail = patch.outputTail;
+    record.lastObservedAt = Date.now();
+    await this.appendEvent(record.taskId, 'process-started', {
+      processId,
+      callId: record.callId,
+      attempt: record.attempt,
+      pid: record.pid ?? null,
+    });
+    return true;
+  }
+
+  async finishProcess(processId: string, outcome: SettleProcessInput): Promise<boolean> {
+    const record = this.processes.get(processId);
+    if (!record || !isOpenProcessStatus(record.status)) return false;
+    const now = Date.now();
+    record.status = outcome.status;
+    if (outcome.exitCode !== undefined) record.exitCode = outcome.exitCode;
+    if (outcome.outputTail !== undefined) record.outputTail = outcome.outputTail;
+    if (outcome.error !== undefined) record.error = outcome.error;
+    record.finishedAt = now;
+    record.lastObservedAt = now;
+    const eventType = outcome.status === 'completed'
+      ? 'process-completed'
+      : outcome.status === 'cancelled'
+        ? 'process-cancelled'
+        : outcome.status === 'unknown'
+          ? 'process-unknown'
+          : 'process-failed';
+    await this.appendEvent(record.taskId, eventType, {
+      processId,
+      callId: record.callId,
+      attempt: record.attempt,
+      exitCode: outcome.exitCode ?? null,
+      error: outcome.error ?? null,
+    });
+    return true;
+  }
+
+  async touchProcess(
+    processId: string,
+    patch: { outputTail?: string; pid?: number } = {},
+  ): Promise<boolean> {
+    const record = this.processes.get(processId);
+    if (!record) return false;
+    record.lastObservedAt = Date.now();
+    if (patch.outputTail !== undefined) record.outputTail = patch.outputTail;
+    if (patch.pid !== undefined) record.pid = patch.pid;
+    return true;
+  }
+
+  async getProcess(processId: string): Promise<TaskProcessRecord | null> {
+    const record = this.processes.get(processId);
+    return record ? clone(record) : null;
+  }
+
+  async getProcessByCall(
+    taskId: string,
+    attempt: number,
+    callId: string,
+  ): Promise<TaskProcessRecord | null> {
+    const record = [...this.processes.values()].find(
+      candidate =>
+        candidate.taskId === taskId &&
+        candidate.attempt === attempt &&
+        candidate.callId === callId,
+    );
+    return record ? clone(record) : null;
+  }
+
+  async listProcesses(taskId: string): Promise<TaskProcessRecord[]> {
+    return [...this.processes.values()]
+      .filter(record => record.taskId === taskId)
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(clone);
+  }
+
+  async listOpenProcesses(taskId?: string): Promise<TaskProcessRecord[]> {
+    return [...this.processes.values()]
+      .filter(record =>
+        isOpenProcessStatus(record.status as TaskProcessStatus) &&
+        (taskId === undefined || record.taskId === taskId),
+      )
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(clone);
+  }
+
+  async listUnconsumedProcesses(taskId: string): Promise<TaskProcessRecord[]> {
+    return [...this.processes.values()]
+      .filter(record =>
+        record.taskId === taskId &&
+        record.consumedAt === undefined &&
+        !isOpenProcessStatus(record.status),
+      )
+      .sort((a, b) => a.startedAt - b.startedAt)
+      .map(clone);
+  }
+
+  async parkForUser(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason: string,
+  ): Promise<boolean> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'running') return false;
+    if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
+    task.status = 'waiting_user';
+    task.leaseOwner = undefined;
+    task.leaseUntil = undefined;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'running',
+      to: 'waiting_user',
+    });
+    await this.appendEvent(taskId, 'task-waiting-user', { attempt, reason });
+    return true;
+  }
+
+  async wakeFromUser(taskId: string, workerId: string): Promise<TaskRecord | null> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'waiting_user') return null;
+    if (task.leaseUntil !== undefined && task.leaseUntil > now) return null;
+    const pending = [...this.approvals.values()].some(
+      record => record.taskId === taskId && isPendingApproval(record, now),
+    );
+    if (pending) return null;
+    task.status = 'running';
+    task.leaseOwner = workerId;
+    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'waiting_user',
+      to: 'running',
+    });
+    await this.appendEvent(taskId, 'task-woken', {
+      attempt: task.attempt,
+      reason: 'approval-decided',
+    });
+    return clone(task);
+  }
+
+  async parkForChild(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    childIds: string[],
+  ): Promise<boolean> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'running') return false;
+    if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
+    task.status = 'waiting_child';
+    task.leaseOwner = undefined;
+    task.leaseUntil = undefined;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'running',
+      to: 'waiting_child',
+    });
+    await this.appendEvent(taskId, 'task-waiting-child', { attempt, childIds });
+    return true;
+  }
+
+  async wakeFromChild(taskId: string, workerId: string): Promise<TaskRecord | null> {
+    const now = Date.now();
+    const task = this.tasks.get(taskId);
+    if (!task || task.status !== 'waiting_child') return null;
+    if (task.leaseUntil !== undefined && task.leaseUntil > now) return null;
+    const unfinished = [...this.tasks.values()].some(
+      candidate =>
+        candidate.parentId === taskId &&
+        (candidate.status === 'queued' || candidate.status === 'running'),
+    );
+    if (unfinished) return null;
+    task.status = 'running';
+    task.leaseOwner = workerId;
+    task.leaseUntil = now + DEFAULT_TASK_LEASE_MS;
+    task.updatedAt = now;
+    await this.appendEvent(taskId, 'status-changed', {
+      from: 'waiting_child',
+      to: 'running',
+    });
+    await this.appendEvent(taskId, 'task-woken', {
+      attempt: task.attempt,
+      reason: 'child-completed',
+    });
+    return clone(task);
+  }
+
+  async createApproval(request: TaskApprovalRequest): Promise<TaskApprovalRecord> {
+    if (request.kind === 'permission' && request.callId) {
+      const existing = await this.findApprovalForCall(
+        request.taskId,
+        request.attempt,
+        request.callId,
+      );
+      if (existing) return existing;
+    }
+    const now = Date.now();
+    const record: TaskApprovalRecord = {
+      id: request.id ?? newApprovalId(),
+      taskId: request.taskId,
+      attempt: request.attempt,
+      kind: request.kind,
+      tool: request.tool,
+      argsJson: request.args === undefined ? undefined : JSON.stringify(request.args),
+      questionsJson: request.questions === undefined
+        ? undefined
+        : JSON.stringify(request.questions),
+      callId: request.callId,
+      status: 'pending',
+      createdAt: now,
+      expiresAt: request.expiresAt ?? approvalExpiresAt(now),
+    };
+    this.approvals.set(record.id, record);
+    await this.appendEvent(request.taskId, 'approval-required', {
+      approvalId: record.id,
+      attempt: record.attempt,
+      kind: record.kind,
+      tool: record.tool ?? null,
+      callId: record.callId ?? null,
+      expiresAt: record.expiresAt,
+    });
+    return clone(record);
+  }
+
+  async getApproval(approvalId: string): Promise<TaskApprovalRecord | null> {
+    const record = this.approvals.get(approvalId);
+    return record ? clone(record) : null;
+  }
+
+  async listApprovals(taskId: string): Promise<TaskApprovalRecord[]> {
+    return [...this.approvals.values()]
+      .filter(record => record.taskId === taskId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(clone);
+  }
+
+  async listPendingApprovals(taskId?: string): Promise<TaskApprovalRecord[]> {
+    const now = Date.now();
+    return [...this.approvals.values()]
+      .filter(record =>
+        isPendingApproval(record, now) &&
+        (taskId === undefined || record.taskId === taskId),
+      )
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(clone);
+  }
+
+  async decideApproval(approvalId: string, decision: ApprovalDecision): Promise<boolean> {
+    const now = Date.now();
+    const record = this.approvals.get(approvalId);
+    if (!record || !isPendingApproval(record, now)) return false;
+    record.status = decision.status;
+    record.decidedBy = decision.decidedBy;
+    record.answerJson = decision.answer === undefined
+      ? undefined
+      : JSON.stringify(decision.answer);
+    record.reason = decision.reason;
+    record.decidedAt = now;
+    await this.appendEvent(record.taskId, 'approval-decided', {
+      approvalId,
+      status: decision.status,
+      decidedBy: decision.decidedBy ?? null,
+      attempt: record.attempt,
+    });
+    return true;
+  }
+
+  async expireApprovals(now = Date.now()): Promise<number> {
+    let expired = 0;
+    for (const record of this.approvals.values()) {
+      if (record.status !== 'pending' || record.expiresAt > now) continue;
+      record.status = 'expired';
+      record.decidedAt = now;
+      expired++;
+      await this.appendEvent(record.taskId, 'approval-expired', {
+        approvalId: record.id,
+      });
+    }
+    return expired;
+  }
+
+  async findApprovalForCall(
+    taskId: string,
+    attempt: number,
+    callId: string,
+  ): Promise<TaskApprovalRecord | null> {
+    const record = [...this.approvals.values()]
+      .filter(candidate =>
+        candidate.taskId === taskId &&
+        candidate.attempt === attempt &&
+        candidate.callId === callId,
+      )
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+    return record ? clone(record) : null;
+  }
+
+  async createWakeup(input: TaskWakeupInput): Promise<TaskWakeupRecord> {
+    const existing = [...this.wakeups.values()].find(record =>
+      record.taskId === input.taskId &&
+      record.reason === input.reason &&
+      record.sourceId === input.sourceId &&
+      record.attempt === input.attempt,
+    );
+    if (existing) return clone(existing);
+
+    const now = Date.now();
+    const record: TaskWakeupRecord = {
+      id: input.id ?? newWakeupId(),
+      taskId: input.taskId,
+      reason: input.reason,
+      sourceId: input.sourceId,
+      attempt: input.attempt,
+      status: 'pending',
+      availableAt: input.availableAt ?? now,
+      createdAt: now,
+    };
+    this.wakeups.set(record.id, record);
+    await this.appendEvent(input.taskId, 'task-wakeup-enqueued', {
+      wakeupId: record.id,
+      reason: record.reason,
+      sourceId: record.sourceId,
+      attempt: record.attempt,
+    });
+    return clone(record);
+  }
+
+  async listPendingWakeups(limit = 20): Promise<TaskWakeupRecord[]> {
+    const now = Date.now();
+    return [...this.wakeups.values()]
+      .filter(record => record.status === 'pending' && record.availableAt <= now)
+      .sort((a, b) =>
+        wakeupPriority(a.reason) - wakeupPriority(b.reason) || a.createdAt - b.createdAt,
+      )
+      .slice(0, Math.max(1, limit))
+      .map(clone);
+  }
+
+  async claimWakeup(wakeupId: string, workerId: string): Promise<boolean> {
+    const now = Date.now();
+    const record = this.wakeups.get(wakeupId);
+    if (!record || record.status !== 'pending' || record.availableAt > now) return false;
+    record.status = 'claimed';
+    record.claimedBy = workerId;
+    record.claimedAt = now;
+    return true;
+  }
+
+  async releaseWakeup(wakeupId: string, delayMs = 1_000): Promise<boolean> {
+    const record = this.wakeups.get(wakeupId);
+    if (!record || record.status !== 'claimed') return false;
+    record.status = 'pending';
+    record.claimedBy = undefined;
+    record.claimedAt = undefined;
+    record.availableAt = Date.now() + Math.max(0, delayMs);
+    return true;
+  }
+
+  async consumeWakeup(wakeupId: string): Promise<boolean> {
+    const record = this.wakeups.get(wakeupId);
+    if (!record || (record.status !== 'pending' && record.status !== 'claimed')) return false;
+    record.status = 'consumed';
+    record.consumedAt = Date.now();
+    record.claimedBy = undefined;
+    return true;
+  }
+
+  async listWakeups(taskId: string): Promise<TaskWakeupRecord[]> {
+    return [...this.wakeups.values()]
+      .filter(record => record.taskId === taskId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(clone);
+  }
+
   async appendEvent(taskId: string, type: string, data: unknown): Promise<TaskEventRecord> {
     const event: TaskEventRecord = {
       seq: this.nextSeq++,
@@ -735,6 +1246,15 @@ export class MemoryTaskStore implements TaskStore {
         for (const verification of this.verifications.values()) {
           if (verification.taskId === task.id) this.verifications.delete(verification.id);
         }
+        for (const processRecord of [...this.processes.values()]) {
+          if (processRecord.taskId === task.id) this.processes.delete(processRecord.id);
+        }
+        for (const approval of [...this.approvals.values()]) {
+          if (approval.taskId === task.id) this.approvals.delete(approval.id);
+        }
+        for (const wakeup of [...this.wakeups.values()]) {
+          if (wakeup.taskId === task.id) this.wakeups.delete(wakeup.id);
+        }
       }
     }
   }
@@ -744,6 +1264,9 @@ export class MemoryTaskStore implements TaskStore {
     this.events.clear();
     this.checkpoints.clear();
     this.verifications.clear();
+    this.processes.clear();
+    this.approvals.clear();
+    this.wakeups.clear();
     this.nextSeq = 1;
   }
 }

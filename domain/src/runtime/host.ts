@@ -354,7 +354,8 @@ export class RuntimeHost {
     return entry;
   }
 
-  private dispatch(sessionId: string, event: AgentEvent): void {
+  /** 向指定会话派发一个事件：写入帧历史并通知订阅者与全局监听（适配器用于注入合成事件）。 */
+  dispatch(sessionId: string, event: AgentEvent): void {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
     const frame: StreamFrame = { seq: entry.frames.length, event };

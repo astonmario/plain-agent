@@ -74,7 +74,12 @@ function loadEnv(): void {
 
 loadEnv();
 
-if (!process.env.API_KEY) {
+/**
+ * 交互式 TUI 和 `task resume` 需要模型；
+ * 只读子命令（task list/status/sessions/skill）不应该被 API Key 挡在门外。
+ */
+function requireApiKey(): void {
+  if (process.env.API_KEY) return;
   console.error('❌ 错误: 未配置 API_KEY\n');
   console.log('请创建 .env 文件（当前目录或 ~/.plain-agent/.env）:');
   console.log('  API_KEY=your-api-key');
@@ -89,11 +94,13 @@ if (!process.env.API_KEY) {
 let storage: SQLiteStorage | MemoryStorage;
 let taskStore: TaskStore;
 let persisted = false;
+let dbPath: string | undefined;
 const projectKey = process.cwd().replace(/[/\\:]/g, '-');
 try {
   const dir = join(homedir(), '.plain-agent', 'projects');
   mkdirSync(dir, { recursive: true });
-  storage = new SQLiteStorage(join(dir, `${projectKey}.db`));
+  dbPath = join(dir, `${projectKey}.db`);
+  storage = new SQLiteStorage(dbPath);
   taskStore = storage.getTaskStore();
   persisted = true;
 } catch {
@@ -244,6 +251,22 @@ async function main(): Promise<void> {
     return;
   }
 
+  // 子命令：task（长任务观察/恢复/取消/审批）
+  if (argv[0] === 'task') {
+    const needsModel = argv[1] === 'resume' ||
+      ((argv[1] === 'approve' || argv[1] === 'reject' || argv[1] === 'answer') &&
+        !argv.includes('--no-resume'));
+    if (needsModel) requireApiKey();
+    const { handleTaskCommand } = await import('./commands/task');
+    await handleTaskCommand(argv.slice(1), {
+      taskStore,
+      createOrchestrator: () => taskOrchestrator,
+      dbPath,
+    });
+    (storage as { close?: () => void }).close?.();
+    return;
+  }
+
   // 加载 MCP 工具
   await loadMcp();
 
@@ -261,6 +284,9 @@ async function main(): Promise<void> {
     await mcpCleanup?.();
     process.exit(0);
   }
+
+  // 交互式 TUI 需要模型凭据
+  requireApiKey();
 
   let sessionId: string | undefined;
   const resumeId = flagValue('resume');

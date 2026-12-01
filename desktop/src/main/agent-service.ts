@@ -19,6 +19,8 @@ import type {
   ChatMessage,
   LLMConfig,
   Session,
+  TaskApprovalRecord,
+  TaskRecord,
   TaskStore,
   Tool,
   McpServerConfig,
@@ -31,7 +33,14 @@ import { resolve, join } from 'path';
 import { randomUUID } from 'crypto';
 import { app } from 'electron';
 import { SettingsStore } from './settings-store.js';
-import type { AppSettings, RemoteSkillSummary, RemoteSkillDetail as DesktopRemoteSkillDetail, SessionEvent } from '../shared/desktop-api.js';
+import type {
+  AppSettings,
+  RemoteSkillSummary,
+  RemoteSkillDetail as DesktopRemoteSkillDetail,
+  SessionEvent,
+  TaskActionResult,
+  TaskDetail,
+} from '../shared/desktop-api.js';
 import * as yaml from 'js-yaml';
 
 /**
@@ -277,6 +286,109 @@ export class AgentService {
   /** 获取当前会话 ID */
   getSessionId(): string {
     return this.host.ensureSession();
+  }
+
+  // ============ 长任务面板（P3-E）============
+
+  /** 最近的任务，按更新时间倒序。 */
+  async listTasks(limit = 50): Promise<TaskRecord[]> {
+    const tasks = await this.taskStore.listTasks();
+    return tasks
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, Math.max(1, Math.min(limit, 200)));
+  }
+
+  /** 任务详情：任务 + 事件 + 进程 + 验证 + 审批。 */
+  async getTaskDetail(taskId: string): Promise<TaskDetail | null> {
+    const task = await this.taskStore.getTask(taskId);
+    if (!task) return null;
+    const [events, processes, verifications, approvals] = await Promise.all([
+      this.taskStore.listEvents(taskId),
+      this.taskStore.listProcesses(taskId),
+      this.taskStore.listVerifications(taskId),
+      this.taskStore.listApprovals(taskId),
+    ]);
+    return { task, events, processes, verifications, approvals };
+  }
+
+  listPendingApprovals(): Promise<TaskApprovalRecord[]> {
+    return this.taskStore.listPendingApprovals();
+  }
+
+  /**
+   * 审批决策：落库 -> 登记唤醒 -> 异步唤醒任务。
+   * 唤醒可能跑很久（会继续执行模型），所以不阻塞 IPC 返回。
+   */
+  async decideApproval(
+    approvalId: string,
+    status: 'allowed' | 'denied',
+    answer?: string[],
+  ): Promise<TaskActionResult> {
+    const approval = await this.taskStore.getApproval(approvalId);
+    if (!approval) return { ok: false, message: '审批不存在' };
+
+    const decided = await this.taskStore.decideApproval(approvalId, {
+      status,
+      decidedBy: 'desktop',
+      answer,
+    });
+    if (!decided) {
+      return { ok: false, message: '审批已决策或已过期', taskId: approval.taskId };
+    }
+
+    try {
+      await this.taskStore.createWakeup({
+        taskId: approval.taskId,
+        reason: status === 'allowed' ? 'approval_granted' : 'approval_rejected',
+        sourceId: approvalId,
+        attempt: approval.attempt,
+      });
+    } catch {
+      // 唤醒登记失败不影响决策本身
+    }
+
+    const targetTask = await this.taskStore.getTask(approval.taskId);
+    void this.taskOrchestrator.resume(approval.taskId).catch(error => {
+      if (!targetTask) return;
+      this.emitEvent(targetTask.sessionId, {
+        type: 'error',
+        error: {
+          name: 'TaskError',
+          message: error instanceof Error ? error.message : String(error),
+        },
+        timestamp: Date.now(),
+      });
+    });
+    return { ok: true, taskId: approval.taskId };
+  }
+
+  async cancelTask(taskId: string): Promise<boolean> {
+    return this.taskOrchestrator.cancel(taskId);
+  }
+
+  /** 手动恢复：异步推进，不阻塞界面。 */
+  async resumeTask(taskId: string): Promise<TaskActionResult> {
+    const task = await this.taskStore.getTask(taskId);
+    if (!task) return { ok: false, message: '任务不存在' };
+    if (task.status === 'completed' || task.status === 'cancelled') {
+      return { ok: false, message: `任务已是终态（${task.status}）`, taskId };
+    }
+    void this.taskOrchestrator.resume(taskId).catch(error => {
+      this.emitEvent(task.sessionId, {
+        type: 'error',
+        error: {
+          name: 'TaskError',
+          message: error instanceof Error ? error.message : String(error),
+        },
+        timestamp: Date.now(),
+      });
+    });
+    return { ok: true, taskId };
+  }
+
+  /** 广播一个事件（用于任务操作的错误提示）。 */
+  private emitEvent(sessionId: string, event: AgentEvent): void {
+    this.host.dispatch(sessionId, event);
   }
 
   // ============ 任务操作（委托给当前会话）============

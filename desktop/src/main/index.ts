@@ -86,6 +86,34 @@ function registerIpcHandlers(): void {
     return agentService!.getRunningTasks(sessionId);
   });
 
+  // 长任务面板（P3-E）
+  ipcMain.handle('tasks:list', (_e, limit?: number) => {
+    return agentService!.listTasks(limit);
+  });
+
+  ipcMain.handle('tasks:getDetail', (_e, taskId: string) => {
+    return agentService!.getTaskDetail(taskId);
+  });
+
+  ipcMain.handle('tasks:pendingApprovals', () => {
+    return agentService!.listPendingApprovals();
+  });
+
+  ipcMain.handle(
+    'tasks:decideApproval',
+    (_e, approvalId: string, status: 'allowed' | 'denied', answer?: string[]) => {
+      return agentService!.decideApproval(approvalId, status, answer);
+    },
+  );
+
+  ipcMain.handle('tasks:cancel', (_e, taskId: string) => {
+    return agentService!.cancelTask(taskId);
+  });
+
+  ipcMain.handle('tasks:resume', (_e, taskId: string) => {
+    return agentService!.resumeTask(taskId);
+  });
+
   // ask_question 回答：直接调 domain 的 pending 注册表（进程级单例，与 agent 实例共享）
   ipcMain.handle('agent:answerInteraction', (_e, id: string, answers: string[]) => {
     submitInteractionAnswer(id, answers);

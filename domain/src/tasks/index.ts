@@ -1,6 +1,10 @@
 export * from './types';
 export * from './checkpoints';
 export * from './verification';
+export * from './processes';
+export * from './approvals';
+export * from './wakeup';
+export * from './child-wait';
 export * from './store';
 export * from './transitions';
 export { MemoryTaskStore } from './memory';
@@ -18,4 +22,11 @@ export type {
   VerificationCheckRunner,
   VerificationRunContext,
 } from './verification-runner';
+export { DurableProcessTracker, observeTaskProcesses } from './process-tracker';
+export type {
+  ProcessIntentInput,
+  ProcessTrackerDeps,
+  ProcessWaitObservation,
+  ProcessWaitState,
+} from './process-tracker';
 

@@ -73,10 +73,29 @@ export const askQuestionTool: Tool = {
       multiSelect: q.multiSelect,
     }));
 
+    // P3-C：持久任务里回答已经落库（decideApproval 的 answer），直接返回，不再阻塞。
+    const store = ctx.taskStore;
+    if (store && ctx.taskId && ctx.toolCallId) {
+      try {
+        const task = await store.getTask(ctx.taskId);
+        const approval = task
+          ? await store.findApprovalForCall(task.id, task.attempt, ctx.toolCallId)
+          : null;
+        if (approval?.status === 'allowed') {
+          const parsed = approval.answerJson ? JSON.parse(approval.answerJson) : [];
+          const answers = Array.isArray(parsed)
+            ? parsed.map(item => String(item))
+            : [String(parsed)];
+          return formatAnswers(questions, answers);
+        }
+      } catch {
+        // 读库失败时退回交互式等待，不影响工具可用性
+      }
+    }
+
     const answersPromise = new Promise<string[]>((resolve) => {
       registerInteraction(id, { resolve });
-    });
-    const abortPromise = new Promise<'aborted'>((resolve) => {
+    });    const abortPromise = new Promise<'aborted'>((resolve) => {
       if (ctx.signal.aborted) return resolve('aborted');
       ctx.signal.addEventListener('abort', () => resolve('aborted'), { once: true });
     });

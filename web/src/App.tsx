@@ -6,6 +6,7 @@ import { formatUsageBadge } from '@plain-agent/domain/usage-format';
 import type { AgentClient, AppSettings, SkillDetail, SkillSummary, AppConfig, HistoryUsage, Workspace, SessionEvent } from './api-client';
 import { McpConfigModal } from './McpConfig';
 import { SkillDiscovery } from './SkillDiscovery';
+import { TasksModal } from './Tasks';
 import { THEMES, applyTheme, getStoredTheme, type ThemeId } from './theme';
 import './styles.css';
 import './extensions.css';
@@ -242,6 +243,7 @@ function App({ client }: AppProps) {
   const [showSkills, setShowSkills] = useState(false);
   const [showSkillDiscovery, setShowSkillDiscovery] = useState(false);
   const [showMcpConfig, setShowMcpConfig] = useState(false);
+  const [showTasks, setShowTasks] = useState(false);
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [settingsForm, setSettingsForm] = useState<AppSettings | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
@@ -311,6 +313,7 @@ function App({ client }: AppProps) {
     client.searchRemoteSkills && client.getRemoteSkillDetail && client.installRemoteSkill
   );
   const supportsWorkspace = Boolean(client.getWorkspace && client.selectWorkspace && client.clearWorkspace);
+  const supportsTasks = Boolean(client.listTasks && client.getTaskDetail);
 
   // 滚动到底部
   useEffect(() => {
@@ -952,6 +955,14 @@ function App({ client }: AppProps) {
                 </svg>
               </button>
             )}
+            {supportsTasks && (
+              <button className="btn-settings" onClick={() => setShowTasks(true)} title="长任务">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M9 6h11M9 12h11M9 18h11"/>
+                  <path d="M4 6h1M4 12h1M4 18h1"/>
+                </svg>
+              </button>
+            )}
             <button className="btn-settings" onClick={() => setShowMcpConfig(true)} title="MCP 配置">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <rect x="3" y="3" width="7" height="7"/>
@@ -1073,6 +1084,11 @@ function App({ client }: AppProps) {
       {/* MCP 配置弹窗 */}
       {showMcpConfig && (
         <McpConfigModal client={client} onClose={() => setShowMcpConfig(false)} />
+      )}
+
+      {/* 长任务面板弹窗 */}
+      {showTasks && (
+        <TasksModal client={client} onClose={() => setShowTasks(false)} />
       )}
 
       {/* ask_question 提问模态（agent 阻塞等答案） */}

@@ -348,7 +348,7 @@ async function executeToolCall(
 
   // 权限检查
   if (ctx.permissionCheck) {
-    const allowed = await ctx.permissionCheck(tool, args);
+    const allowed = await ctx.permissionCheck(tool, args, call.id);
     if (!allowed) {
       return emitResult(tool.name, `[权限拒绝] 工具 ${tool.name} 需要用户授权`);
     }

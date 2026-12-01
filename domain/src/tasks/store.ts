@@ -1,12 +1,32 @@
 import type { TaskEventRecord, TaskRecord, TaskStatus } from './types';
 import type { TaskCheckpoint } from './checkpoints';
 import type {
+  ApprovalDecision,
+  TaskApprovalRecord,
+  TaskApprovalRequest,
+} from './approvals';
+import type {
+  TaskWakeupInput,
+  TaskWakeupRecord,
+} from './wakeup';
+import type {
+  SettleProcessInput,
+  TaskProcessIntent,
+  TaskProcessRecord,
+} from './processes';
+import type {
   TaskVerificationRecord,
   VerificationCheckOutcome,
   VerificationCheckSeed,
 } from './verification';
 
 export type TaskTerminalStatus = 'completed' | 'failed' | 'cancelled';
+
+export interface ProcessWakeResult {
+  task: TaskRecord;
+  /** 已 settle 且本次被标记 consumed 的进程记录；结果只应回注这一次。 */
+  records: TaskProcessRecord[];
+}
 
 /** TaskStore 将任务状态、事件、checkpoint 与验证记录作为同一持久化边界管理。 */
 export interface TaskStore {
@@ -56,6 +76,38 @@ export interface TaskStore {
   claimTask(taskId: string, workerId: string): Promise<TaskRecord | null>;
   renewLease(taskId: string, workerId: string, attempt?: number): Promise<boolean>;
   releaseLease(taskId: string, workerId: string, attempt?: number): Promise<boolean>;
+  /**
+   * running -> waiting_process：释放租约但保留 attempt 与 checkpoint。
+   * Guard: status='running' AND lease_owner AND attempt AND lease 未过期。
+   */
+  parkAttempt(taskId: string, workerId: string, attempt: number, reason: string): Promise<boolean>;
+  /**
+   * waiting_process -> running：唤醒时接管租约，attempt 不变。
+   * 只有在该任务已无 open 进程时才会成功；同时把已 settle 且未回注的进程记录
+   * 标记为 consumed，保证结果只回注一次。
+   */
+  wakeProcessWait(taskId: string, workerId: string): Promise<ProcessWakeResult | null>;
+  /**
+   * running -> waiting_user：释放租约，保留 attempt 与 checkpoint，
+   * 等用户对 pending approval 做出决定。
+   */
+  parkForUser(taskId: string, workerId: string, attempt: number, reason: string): Promise<boolean>;
+  /**
+   * waiting_user -> running：用户已决策，接管租约继续同一次 attempt。
+   * 还有 pending 审批时返回 null。
+   */
+  wakeFromUser(taskId: string, workerId: string): Promise<TaskRecord | null>;
+  /**
+   * running -> waiting_child：还有子任务在跑，释放租约等 child_completed 唤醒。
+   */
+  parkForChild(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    childIds: string[],
+  ): Promise<boolean>;
+  /** waiting_child -> running：子任务都结束后接管租约；还有 queued/running 子任务时返回 null。 */
+  wakeFromChild(taskId: string, workerId: string): Promise<TaskRecord | null>;
   /** 回收过期租约；普通执行任务排队重试，验证任务保留 attempt 供原地续跑。 */
   recoverExpiredTasks(now?: number): Promise<number>;
   /**
@@ -131,5 +183,63 @@ export interface TaskStore {
   ): Promise<'completed' | 'failed' | null>;
 
   deleteTasksBySession(sessionId: string): Promise<void>;
+
+  // ---- P3-B：后台进程持久化观察 ----
+
+  /** 写入进程启动意图；同 (taskId, attempt, callId) 幂等，已存在时直接返回它。 */
+  createProcess(intent: TaskProcessIntent): Promise<TaskProcessRecord>;
+  /** 确认 spawn 成功：starting -> running，写入 pid/日志路径。 */
+  markProcessRunning(
+    processId: string,
+    pid: number | undefined,
+    patch?: { logPath?: string; outputTail?: string },
+  ): Promise<boolean>;
+  /**
+   * 写入终态。幂等：已经是终态时返回 false，不覆盖已有 exit code / 输出。
+   * 终态与 task-process-* 事件在同一个事务里写入。
+   */
+  finishProcess(processId: string, outcome: SettleProcessInput): Promise<boolean>;
+  /** 刷新观察时间（用于宽限窗口和恢复探测）。 */
+  touchProcess(processId: string, patch?: { outputTail?: string; pid?: number }): Promise<boolean>;
+  getProcess(processId: string): Promise<TaskProcessRecord | null>;
+  getProcessByCall(taskId: string, attempt: number, callId: string): Promise<TaskProcessRecord | null>;
+  listProcesses(taskId: string): Promise<TaskProcessRecord[]>;
+  /** 未 settle 的进程（starting/running），可按 taskId 过滤。 */
+  listOpenProcesses(taskId?: string): Promise<TaskProcessRecord[]>;
+  /** settle 但还没回注给模型的进程记录。 */
+  listUnconsumedProcesses(taskId: string): Promise<TaskProcessRecord[]>;
+
+  // ---- P3-C：审批与人工问题 ----
+
+  /** 创建审批；同 (taskId, attempt, callId) 且 kind='permission' 时幂等。 */
+  createApproval(request: TaskApprovalRequest): Promise<TaskApprovalRecord>;
+  getApproval(approvalId: string): Promise<TaskApprovalRecord | null>;
+  listApprovals(taskId: string): Promise<TaskApprovalRecord[]>;
+  /** pending 且未过期，可按 taskId 过滤（UI 重启后靠它显示待办）。 */
+  listPendingApprovals(taskId?: string): Promise<TaskApprovalRecord[]>;
+  /** 只允许 pending -> 决策；重复决策或已过期返回 false。 */
+  decideApproval(approvalId: string, decision: ApprovalDecision): Promise<boolean>;
+  /** 把过期未决策的审批标为 expired，返回条数。 */
+  expireApprovals(now?: number): Promise<number>;
+  /** 恢复时按 taskId + attempt + callId 找已有审批，避免重新生成 tool call。 */
+  findApprovalForCall(
+    taskId: string,
+    attempt: number,
+    callId: string,
+  ): Promise<TaskApprovalRecord | null>;
+
+  // ---- P3-D：统一唤醒 ----
+
+  /** 落库唤醒请求；同 (taskId, reason, sourceId, attempt) 幂等。 */
+  createWakeup(input: TaskWakeupInput): Promise<TaskWakeupRecord>;
+  /** 按优先级返回可处理的 pending 唤醒。 */
+  listPendingWakeups(limit?: number): Promise<TaskWakeupRecord[]>;
+  /** pending -> claimed（带 worker 与 available_at guard）。 */
+  claimWakeup(wakeupId: string, workerId: string): Promise<boolean>;
+  /** claimed -> pending，延迟下次可处理时间（保持等待，不消耗重试）。 */
+  releaseWakeup(wakeupId: string, delayMs?: number): Promise<boolean>;
+  /** 终态：处理完成或确认无需处理。 */
+  consumeWakeup(wakeupId: string): Promise<boolean>;
+  listWakeups(taskId: string): Promise<TaskWakeupRecord[]>;
 }
 

@@ -599,17 +599,20 @@ Lane E: Step 5（等待 Step 4）
 
 下一阶段只有满足以下条件才算完成：
 
-- [ ] `completed` 只由验证结果驱动；
-- [ ] 验证结果、失败原因和 artifact 引用可查询；
-- [ ] `waiting_process` 能区分运行中、已完成和未知；
-- [ ] 未知副作用结果默认进入 `blocked`；
-- [ ] pending approval 可跨重启恢复；
-- [ ] waiting 状态释放 lease，唤醒时重新 claim；
-- [ ] child/process/approval wakeup 幂等；
-- [ ] stale worker 无法覆盖新 attempt；
-- [ ] Desktop/CLI 仍保持现有交互式兼容；
-- [ ] SQLite/Memory、正常路径和崩溃恢复测试全部通过；
-- [ ] Server API 只在共享 TaskStore 之上提供适配，不复制状态机。
+- [x] `completed` 只由验证结果驱动；
+- [x] 验证结果、失败原因和 artifact 引用可查询；
+- [x] `waiting_process` 能区分运行中、已完成和未知；
+- [x] 未知副作用结果默认进入 `blocked`；
+- [x] pending approval 可跨重启恢复；
+- [x] waiting 状态释放 lease，唤醒时重新 claim；
+- [x] child/process/approval wakeup 幂等；（2026-12-01 补 child_completed）
+- [x] stale worker 无法覆盖新 attempt；
+- [x] Desktop/CLI 仍保持现有交互式兼容；
+- [x] SQLite/Memory、正常路径和崩溃恢复测试全部通过；
+- [ ] **Server API 只在共享 TaskStore 之上提供适配，不复制状态机。—— 未做（延期）**
+
+> **状态（2026-12-01）：10/11 完成。** 唯一未完成的 #11（Server 任务 API）已明确延期，
+> 不阻塞本阶段收口；范围、影响和触发条件见 §17。
 
 ## 11. 建议的第一批 coding 任务
 
@@ -625,3 +628,377 @@ Lane E: Step 5（等待 Step 4）
 这样可以先把“任务完成是否可信”固定下来，再进入 OS 进程恢复这一块风险更高的工作。
 
 > **2026-10-18 更新：Step 0 + Step 1 已完成。** 计划文档 `docs/long-task-verification-plan.md`，coding 文档 `docs/long-task-verification-code-plan.md`。`verifying` 已具备租约续期、崩溃恢复（不重跑 Agent turn）、逐检查证据落库和 store 级完成守卫；CLI `--verify` 与 Desktop `settings.verification` 已接线。下一阶段为 P3-B（后台进程持久化观察）。
+
+---
+
+## 12. P3-B 实施状态（2026-12-01）
+
+Step 2（后台进程持久化观察 + `waiting_process` 恢复）已落地并通过回归。
+
+### 12.1 已落地
+
+| 能力 | 位置 |
+|---|---|
+| 进程生命周期模型、指纹、观察判定 | `domain/src/tasks/processes.ts` |
+| `task_processes` 表（唯一索引 `(task_id, attempt, call_id)`）、增量建表兼容旧库 | `domain/src/tasks/sqlite.ts` |
+| Memory 实现的等价行为 | `domain/src/tasks/memory.ts` |
+| Store 契约：`createProcess` / `markProcessRunning` / `finishProcess` / `touchProcess` / `getProcess` / `getProcessByCall` / `listProcesses` / `listOpenProcesses` / `listUnconsumedProcesses` / `parkAttempt` / `wakeProcessWait` | `domain/src/tasks/store.ts` |
+| 落库适配器：`intent -> running -> settled`，终态幂等 | `domain/src/tasks/process-tracker.ts` |
+| `JobRegistry.launch` 改为 async：**先落库再 spawn**，退出后写 terminal record 再通知 `onSettled` | `domain/src/tools/jobs.ts` |
+| bash 工具把 `taskId + toolCallId` 传给注册表 | `domain/src/tools/bash.ts` |
+| Agent 在存在 TaskStore 时注入 `DurableProcessTracker` | `domain/src/agent.ts` |
+| `parkAttempt` / `wakeProcessWait` / `observeWaitingProcesses` / 进程结果注入 | `domain/src/tasks/orchestrator.ts` |
+| 测试：`test:process`（Memory + SQLite 双跑，含真实子进程） | `domain/test/test-task-process-recovery.ts` |
+
+### 12.2 状态语义
+
+```text
+turn completed
+  -> listOpenProcesses(task) 非空
+  -> parkAttempt: running -> waiting_process（释放 lease，保留 attempt/checkpoint）
+  -> 进程退出：terminal record + process-completed 事件（同一事务）
+  -> 观察：无 open 进程 -> wakeProcessWait: waiting_process -> running（attempt 不变）
+  -> 注入进程结果（写一条 user 消息 + 清 checkpoint）
+  -> 新的 turn 重新推理，再进入 verifying
+```
+
+判定规则：
+
+- 进程存活（`process.kill(pid, 0)`）→ 继续等待；
+- 有 terminal record → `ready`，只唤醒一次；
+- `starting` 且无 pid、或 pid 消失且无 terminal record → 超过 `processGraceMs`（默认 2s）后 `unknown` → 任务 `blocked`，**不重跑命令**；
+- 每次唤醒只回注一次：`wakeProcessWait` 在同一事务里把已 settle 的记录写成 `consumed_at`。
+
+新增事件：`process-intent`、`process-started`、`process-observed`、`process-completed`、`process-failed`、`process-cancelled`、`process-unknown`、`task-waiting-process`、`task-woken`、`process-results-injected`。
+
+### 12.3 与计划的三点偏差
+
+1. **唤醒用轮询而不是事件回调**：编排器按 `processObservationIntervalMs`（默认 5s）扫描 `waiting_process` 任务。`JobRegistry.onSettled` 已经提供了「终态落库后」的钩子，统一唤醒器留给 P3-D；当前实现能在进程退出后 5s 内推进，且重启后行为一致。
+2. **结果注入方式**：唤醒时不重放 checkpoint，而是把进程结果写成一条 task transcript 的 user 消息并清空 `checkpointId`，让下一次 turn 真正重新推理。原因是 checkpoint 可能停在 `after_llm`，直接回放会把「模型已经说完」当成结论。
+3. **spawn 前崩溃按 `unknown` 处理**：计划测试矩阵写的是「任务可重试」，但崩溃点可能落在 `spawn()` 与「写 pid」之间，两者不可区分。按计划 §2.2 的边界（「无法证明安全恢复时进入 `blocked`，不能静默重跑」）保守处理，等人工显式恢复。
+
+### 12.4 验收
+
+```text
+pnpm -r typecheck                        passed（domain/cli/server/web/desktop）
+pnpm --filter @plain-agent/domain test:process   passed（memory + sqlite 各 8 组，含真实子进程）
+pnpm --filter @plain-agent/domain test:tasks     passed
+pnpm --filter @plain-agent/domain test:jobs      passed
+pnpm --filter @plain-agent/domain test:logfile   passed
+pnpm --filter @plain-agent/domain test:loop      passed
+pnpm --filter @plain-agent/domain test:subagent  passed（33）
+```
+
+### 12.5 仍未实现
+
+- P3-C：审批与 `ask_question` 的 `waiting_user` 持久化 → 权限路径已落地，见 §13；
+- P3-D：统一事件唤醒器 → 已落地，见 §14；
+- P3-E：**Server 任务 API 未做（延期）**，见 §17；Desktop 任务面板与审批 UI 已落地，见 §15；
+  CLI 侧已落地 `task list/status/resume/cancel/approvals/approve/reject`，见 `docs/CLI-TASK-COMMANDS.md`；
+- P3-F：Cron / Heartbeat。
+
+`TaskOrchestrator.observeWaitingProcesses()` 是公开方法，Server/Desktop 后续接任务 API 时可以直接复用，
+不需要再复制一套等待判定。
+
+另外，`waiting_process` 目前只由「编排器 turn 结束」触发；如果模型在同一次 turn 里持续等待后台进程而不是结束 turn，仍会走原有的 `job_output` 轮询语义，这一层留给 P3-D 统一。
+
+---
+
+## 13. P3-C 实施状态（2026-12-01，权限路径）
+
+`asks` 模式下的危险工具审批已可跨重启恢复，`waiting_user` 不再是空状态。
+
+### 13.1 已落地
+
+| 能力 | 位置 |
+|---|---|
+| 审批模型、`ApprovalRequiredError`、TTL（默认 24h） | `domain/src/tasks/approvals.ts` |
+| `task_approvals` 表 + `(task_id, attempt, call_id)` 部分唯一索引 | `domain/src/tasks/sqlite.ts` |
+| Store 契约：`createApproval` / `decideApproval` / `listPendingApprovals` / `findApprovalForCall` / `expireApprovals` / `parkForUser` / `wakeFromUser` | `domain/src/tasks/store.ts` |
+| Memory 等价实现 | `domain/src/tasks/memory.ts` |
+| `permissionCheck` 带 callId，ask 模式下落库并抛 `ApprovalRequiredError` | `domain/src/agent.ts` |
+| `AgentTurnResult.status = 'waiting_user'`（类型原本已预留） | `domain/src/agent.ts` |
+| 编排器：turn 返回 waiting_user -> `parkForUser`；`resume()` 检查 pending；`recover()` 唤醒已决策任务、`expireApprovals()` | `domain/src/tasks/orchestrator.ts` |
+| CLI：`task approvals` / `task approve` / `task reject` | `cli/src/commands/task.ts` |
+| 测试：`test:approval`（Memory + SQLite）、`test:task`（CLI） | `domain/test/test-task-approval.ts`、`cli/test/task-command.ts` |
+
+### 13.2 流程
+
+```text
+tool needs approval (permissionMode='ask' + dangerous + 有 TaskStore)
+  -> createApproval(taskId, attempt, callId)   [pending 落库]
+  -> throw ApprovalRequiredError
+  -> agent 捕获 -> turn.status = 'waiting_user'（after_llm checkpoint 保留 pendingToolCalls）
+  -> orchestrator.parkForUser: running -> waiting_user（释放 lease，attempt 不变）
+  -> 用户: pnpm cli task approve <id>
+  -> decideApproval: pending -> allowed（只能决策一次）
+  -> orchestrator.resume: wakeFromUser（接管 lease）-> execute(adopted attempt)
+  -> agent.resume 从 checkpoint 重放 pendingToolCalls（同一个 callId）
+  -> permissionCheck 命中 allowed -> 工具真正执行
+```
+
+### 13.3 决策语义
+
+- 审批绑定 `(taskId, attempt, callId)`：**新 attempt 查不到旧审批**，stale answer 不会放行新执行；
+- `allowed` 才会放行；`denied` / `expired` / `cancelled` 一律按拒绝处理，工具拿到「[权限拒绝]」继续推理；
+- 同一审批只能决策一次，二次决策返回 false（CLI 会提示「未生效」）；
+- 过期由 `expireApprovals()` 统一标记，`listPendingApprovals()` 只返回未过期的；
+- 没有持久任务（交互式 `submit()`）时保持原行为：ask 模式直接返回 false，不写库。
+
+### 13.4 与计划的偏差
+
+1. **审批与提问共用一张表**：question 类在 §16 补上了（`permissionCheck` 里先于工具执行拦截，
+   工具恢复时直接读取已落库答案）。
+2. **决策后由唤醒器推进**：`decideApproval` 之后由调用方登记 `approval_granted/approval_rejected` 唤醒，
+   唤醒器 drain 时统一调用 `resume()`（见 §14）。
+3. **审批入口**：当时只有 CLI；2026-12-01 的 P3-E 已补上 Desktop 任务面板与审批 UI（§15），
+   现在两端都能处理 `waiting_user`。
+
+### 13.5 验收
+
+```text
+pnpm -r typecheck                                  passed
+pnpm --filter @plain-agent/domain test:approval     passed（memory + sqlite）
+pnpm --filter @plain-agent/cli test:task            37/37
+pnpm --filter @plain-agent/domain test:process      passed
+pnpm --filter @plain-agent/domain test:tasks        passed
+pnpm --filter @plain-agent/domain test:loop         passed
+pnpm --filter @plain-agent/domain test:subagent     passed（33）
+```
+
+---
+
+## 14. P3-D 实施状态（2026-12-01，统一唤醒器）
+
+外部事件（进程结束 / 审批决策）不再靠各自调用方硬编码 `resume()`，而是统一登记成持久化唤醒，
+由 `WakeupCoordinator` 判定条件后推进。
+
+### 14.1 已落地
+
+| 能力 | 位置 |
+|---|---|
+| 唤醒模型、优先级、`WakeupCoordinator` | `domain/src/tasks/wakeup.ts` |
+| `task_wakeups` 表 + `(task_id, reason, source_id, attempt)` 唯一索引 | `domain/src/tasks/sqlite.ts` |
+| Store 契约：`createWakeup` / `listPendingWakeups` / `claimWakeup` / `releaseWakeup` / `consumeWakeup` / `listWakeups` | `domain/src/tasks/store.ts` |
+| Memory 等价实现 | `domain/src/tasks/memory.ts` |
+| 进程终态落库后自动登记 `process_completed` | `domain/src/tasks/process-tracker.ts` |
+| 编排器 `notifyWakeup()` / `drainWakeups()`，`recover()` 先 drain 再扫任务 | `domain/src/tasks/orchestrator.ts` |
+| CLI `approve/reject` 登记 `approval_granted/approval_rejected` | `cli/src/commands/task.ts` |
+| 测试 `test:wakeup`（Memory + SQLite） | `domain/test/test-task-wakeup.ts` |
+
+### 14.2 语义
+
+```text
+事件 -> createWakeup（幂等）-> pending
+drain: claimWorker -> 判定
+  resume  条件满足  -> resume() -> consume
+  wait    条件不满足 -> release(available_at = now + retryDelay) 不消耗 attempt
+  drop    任务终态/已不在等待 -> consume
+```
+
+- 幂等键：`(taskId, reason, sourceId, attempt)`；同一事件重复登记不会重复唤醒；
+- 优先级：`approval_granted` > `approval_rejected` > `process_completed` > `child_completed` > `lease_expired` > `manual`；
+- 判定条件：审批看是否还有 pending，进程看是否还有 open process，子任务看是否还有 queued/running；
+- 手动唤醒同样受条件约束（不能绕过未满足的等待）；
+- resume 抛错时释放回 pending，事件不丢；
+- 唤醒器自己不执行 Agent，只调用编排器 `resume()`；`claimed` 带 worker + `available_at` guard，多 worker 不重复处理。
+
+### 14.3 与计划的偏差
+
+1. **仍是「登记 + 轮询 drain」而不是纯推送**：事件发生时只做 enqueue，`WakeupCoordinator` 按
+   `wakeupIntervalMs`（默认 1.5s）drain。真正的事件推送需要宿主（Desktop/Server）在进程内保持长连接，
+   当前 CLI 每次命令都是短进程，轮询是唯一可靠形态。
+2. **`child_completed` 已接线**（2026-12-01 补充）：`wait_subagent` 前拦截 → `waiting_child`，
+   子任务终态由 `SubagentRuntime` 登记唤醒；`lease_expired` 仍由 `recoverExpiredTasks()` 推进，
+   没有独立生产者（租约恢复本身就是触发源）。见 §14.5。
+3. **P3-B 的 5s 进程观察保留为安全网**：它与 `process_completed` 唤醒并存，`wakeProcessWait` 的
+   `status='waiting_process'` guard 让两者不会重复推进。
+
+### 14.4 验收
+
+```text
+pnpm -r typecheck                                passed
+domain test:wakeup                               passed（memory + sqlite，8 组）
+domain test:approval / test:process / test:tasks  passed
+cli test:task                                    37/37
+domain test:loop / test:subagent                 passed
+```
+
+### 14.5 `child_completed` 接线（2026-12-01）
+
+之前 `wait_subagent` 是在工具内部 `await`，父任务一直占着租约阻塞；`waiting_child` 状态没有生产者，
+唤醒器里 `child_completed` 只有判定。现在补成完整链路：
+
+```text
+模型调用 wait_subagent
+  -> permissionCheck 拦截（工具执行前）
+  -> 还有 queued/running 的子任务 -> throw ChildWaitRequiredError(childIds)
+  -> turn.status = 'waiting_child'
+  -> orchestrator.parkForChild: running -> waiting_child（释放 lease，attempt 不变）
+  -> 子任务终态：SubagentRuntime.finish -> createWakeup(child_completed, sourceId=childRunId)
+  -> WakeupCoordinator: 父任务 waiting_child 且无未结束子任务 -> resume
+  -> 从 checkpoint 重放 wait_subagent（子任务已结束，直接返回结果）
+```
+
+- Store 新增 `parkForChild` / `wakeFromChild`（SQLite + Memory，行为一致）；
+- `SubagentRuntime.finish()` 在所有终态（completed/failed/cancelled/blocked）后调用
+  `notifyParentOfChild()`，spawn 失败路径同样登记；
+- 幂等键 `(taskId, child_completed, childRunId, attempt)`：重复完成不会重复唤醒；
+- `recover()` 对 `waiting_child` 不再直接 `blocked`：子任务未结束就 defer，结束就恢复；
+- 子任务等待不再依赖 `wait_subagent` 的 timeout 语义，改由唤醒器推进（无模型运行时也成立）。
+
+验证：
+
+```text
+domain test:subagent   39 通过（新增 child_completed 生产者与幂等断言）
+domain test:wakeup     passed（新增 park/wake、判定等待、编排器端到端）
+```
+
+---
+
+## 15. P3-E 实施状态（2026-12-01，Desktop 任务面板）
+
+任务状态和审批第一次有了图形入口。渲染层是共享的 `@plain-agent/web` 组件，
+桌面端通过 IPC 取数据；Web 端未实现这些接口时入口自动隐藏。
+
+### 15.1 已落地
+
+| 能力 | 位置 |
+|---|---|
+| 任务面板组件（列表 / 详情 / 审批 / 进程 / 验证 / 事件） | `web/src/Tasks.tsx` |
+| 客户端可选接口（`listTasks` / `getTaskDetail` / `listPendingApprovals` / `decideApproval` / `cancelTask` / `resumeTask`） | `web/src/api-client.ts`、`web/src/desktop-client.ts` |
+| 主进程服务：任务查询、审批决策 + 唤醒、取消、恢复 | `desktop/src/main/agent-service.ts` |
+| IPC：`tasks:list` / `tasks:getDetail` / `tasks:pendingApprovals` / `tasks:decideApproval` / `tasks:cancel` / `tasks:resume` | `desktop/src/main/index.ts`、`desktop/src/preload/index.ts` |
+| 共享类型 `TaskDetail` / `TaskActionResult` | `desktop/src/shared/desktop-api.ts` |
+| 标题栏入口（仅桌面端显示） | `web/src/App.tsx` |
+| 面板样式 | `web/src/extensions.css` |
+
+### 15.2 交互
+
+- 标题栏点「长任务」（列表图标）打开面板；左侧按更新时间倒序列出任务，带状态图标、
+  尝试次数和「待审批 N」徽标；右侧是选中任务的详情。
+- 审批卡片直接「批准 / 拒绝」：落库决策 → 登记 `approval_granted/rejected` 唤醒 →
+  后台异步 `resume()`，面板 2 秒后刷新到新状态。
+- 详情页可「恢复」（waiting_user / waiting_process / blocked / queued）和「取消任务」。
+- 数据每 2 秒轮询一次：状态由编排器推进，界面只做展示与决策。
+
+### 15.3 怎么触发审批
+
+1. 设置里把 `permissionMode` 换成 `ask`（默认 `standard`）；
+2. 让 Agent 调用危险工具（`bash` / `write_file` / `edit_file` / `job_kill` / `create_skill`）；
+3. 任务转 `waiting_user`，标题栏「长任务」里出现待审批，或在 CLI 用 `pnpm cli task approvals`。
+
+### 15.4 验收
+
+```text
+pnpm -r typecheck                 passed（domain / cli / server / web / desktop）
+pnpm --filter @plain-agent/desktop typecheck       passed
+pnpm --filter @plain-agent/desktop typecheck:web   passed
+pnpm build（electron-vite）       passed
+```
+
+构建提示：`electron-vite build` 在本机默认 `%TEMP%` 下会遇到 esbuild 清理临时文件
+`Access is denied`（与本次改动无关），把 `TEMP/TMP` 指到工作区目录即可正常打包。
+
+### 15.5 仍未实现
+
+- **Server 任务 API：未做（延期）**，见 §17；其余未实现项：
+- 全局审批角标/系统通知（面板内轮询，不弹通知）；
+- 任务面板的 Desktop 自动化测试（当前只有 typecheck + 构建验证，逻辑层由 domain 测试覆盖）。
+
+---
+
+## 16. P3-C.2 `ask_question` 持久化（2026-12-01）
+
+提问类的人工输入也走 `waiting_user` 了：桌面端在任务面板里直接回答，CLI 用 `task answer`。
+
+### 16.1 机制
+
+```text
+模型调用 ask_question
+  -> permissionCheck 里先于工具执行拦截（tool.name === 'ask_question'）
+  -> createApproval(kind='question', questions, callId)   [pending]
+  -> throw ApprovalRequiredError -> turn.status='waiting_user'
+  -> 用户回答：CLI `task answer` / 面板输入框
+  -> decideApproval(allowed, answer=[...]) + 唤醒
+  -> resume 从 checkpoint 重放同一个 tool call
+  -> permissionCheck 看到 allowed -> 放行
+  -> ask_question 工具从库里读到 answerJson，直接返回 Q/A，不再阻塞
+```
+
+要点：
+
+- 拦截点放在 `permissionCheck`（工具执行之前），因为这个位置的异常能冒泡到编排器，
+  而工具内部的 await 只会把 turn 挂死；
+- 答案以 JSON 数组落库，恢复时按问题顺序格式化；不再依赖进程内 `registerInteraction`；
+- 交互式会话（无 TaskStore）保持原行为：工具照旧阻塞等待 `submitInteractionAnswer`；
+- 权限审批和提问共用 `task_approvals`，`kind` 区分，`approve/reject` 与 `answer` 分别校验类型。
+
+### 16.2 入口
+
+- 桌面端：任务面板里 question 类审批显示问题正文 + 选项 + 输入框，多问题逐个回答；
+- CLI：`pnpm cli task answer <审批 ID> "回答"`，多问题用重复 `--answer`。
+
+### 16.3 验收
+
+```text
+domain test:approval                 passed（含 ask_question 读取已落库答案，memory + sqlite）
+cli test:task                        42/42（含 task answer 与类型校验）
+pnpm -r typecheck                    passed
+```
+
+### 16.4 仍未实现
+
+- 提问的选项多选（`multiSelect`）在面板里按单选处理，多选用文本回答；
+- 提问超时语义：持久任务不再走 10 分钟进程内超时，改由审批 TTL（24h）约束。
+
+---
+
+## 17. 未做清单（明确延期，不是遗漏）
+
+以下能力**没有实现，且按决定延期**。它们不属于 P3-A ~ P3-D 的可靠性闭环，
+不影响 Desktop / CLI 上的任务、验证、审批、问答与恢复。
+
+### 17.1 Server 任务 API（§10 #11，未做）
+
+| 项 | 现状 |
+|---|---|
+| HTTP 任务端点（创建/查询/取消/恢复/审批决策） | ❌ 未实现 |
+| SSE 任务事件（订阅 TaskStore 事件、按 seq 续传） | ❌ 未实现 |
+| `AgentManager` 与任务状态机的关系 | 仍是**会话级内存队列**，重启不恢复 |
+| Web 端任务面板入口 | ❌ 不显示（`WebClient` 未实现 `listTasks` 等可选接口，`App.tsx` 自动隐藏） |
+
+**影响范围（只有这些）：**
+
+1. 通过 HTTP/SSE 使用 plain-agent 的客户端拿不到任务列表、时间线和审批；
+2. Server 进程重启后，正在会话里跑的任务不会恢复（CLI / Desktop 会恢复）；
+3. 浏览器端无法审批 `permissionMode='ask'` 的任务——必须在 Desktop 或 CLI 处理。
+
+**已经为它准备好的东西（做的时候不用重新设计）：**
+
+- `TaskStore` 全部能力（任务/事件/检查点/验证/进程/审批/唤醒）都在 domain，与传输层无关；
+- `TaskOrchestrator.observeWaitingProcesses()`、`notifyWakeup()`、`drainWakeups()` 已公开；
+- `AgentClient`（`web/src/api-client.ts`）已预留可选任务方法，实现即点亮同一套面板；
+- 计划 §3 Step 5 已写明边界：**Server 只做适配，不复制状态机**，任务状态以共享 `TaskStore` 为准。
+
+**触发条件（满足任一再立项）：**
+
+- 需要浏览器/多客户端共享同一份任务状态；
+- 需要 Server 重启后继续跑长任务；
+- 需要把审批暴露给非桌面客户端。
+
+**启动时的大致工作量**：`server/src/manager.ts` 接入 `TaskOrchestrator` + 一组 `GET/POST /tasks*`
+路由 + SSE 任务事件流（复用现有 SSE 帧格式）+ Web 端 `WebClient` 实现任务接口，约 1~2 个正常迭代。
+
+### 17.2 其他延期项
+
+- `ask_question` 的 `multiSelect` 多选控件（当前按单选 + 文本处理）；
+- 全局审批角标 / 系统通知（面板内轮询）；
+- Desktop 任务面板的 UI 自动化测试（逻辑层由 domain 测试覆盖）；
+- P3-F Cron / Heartbeat（计划原本就排在最后）；
+- 分布式 worker、多租户、side-effect exactly-once（计划明确排除）。
+
+### 17.3 代码里的标记
+
+`server/src/manager.ts` 顶部注释已标注「长任务 API 未实现」并指向本节，
+避免后来者误以为 Server 已经支持持久任务。

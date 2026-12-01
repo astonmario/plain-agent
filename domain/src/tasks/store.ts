@@ -6,6 +6,10 @@ import type {
   TaskApprovalRequest,
 } from './approvals';
 import type {
+  TaskWakeupInput,
+  TaskWakeupRecord,
+} from './wakeup';
+import type {
   SettleProcessInput,
   TaskProcessIntent,
   TaskProcessRecord,
@@ -208,5 +212,19 @@ export interface TaskStore {
     attempt: number,
     callId: string,
   ): Promise<TaskApprovalRecord | null>;
+
+  // ---- P3-D：统一唤醒 ----
+
+  /** 落库唤醒请求；同 (taskId, reason, sourceId, attempt) 幂等。 */
+  createWakeup(input: TaskWakeupInput): Promise<TaskWakeupRecord>;
+  /** 按优先级返回可处理的 pending 唤醒。 */
+  listPendingWakeups(limit?: number): Promise<TaskWakeupRecord[]>;
+  /** pending -> claimed（带 worker 与 available_at guard）。 */
+  claimWakeup(wakeupId: string, workerId: string): Promise<boolean>;
+  /** claimed -> pending，延迟下次可处理时间（保持等待，不消耗重试）。 */
+  releaseWakeup(wakeupId: string, delayMs?: number): Promise<boolean>;
+  /** 终态：处理完成或确认无需处理。 */
+  consumeWakeup(wakeupId: string): Promise<boolean>;
+  listWakeups(taskId: string): Promise<TaskWakeupRecord[]>;
 }
 

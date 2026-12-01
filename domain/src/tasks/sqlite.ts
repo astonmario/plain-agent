@@ -22,6 +22,13 @@ import type {
   TaskApprovalRequest,
 } from './approvals';
 import { approvalExpiresAt, newApprovalId } from './approvals';
+import type {
+  TaskWakeupInput,
+  TaskWakeupRecord,
+  WakeupReason,
+  WakeupStatus,
+} from './wakeup';
+import { newWakeupId, wakeupPriority } from './wakeup';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 const CLAIMABLE_STATUSES = ['queued', 'running'] as const;
@@ -183,6 +190,26 @@ export class SQLiteTaskStore implements TaskStore {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_task_approvals_call
         ON task_approvals(task_id, attempt, call_id)
         WHERE call_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS task_wakeups (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        claimed_by TEXT,
+        claimed_at INTEGER,
+        consumed_at INTEGER,
+        available_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_task_wakeups_key
+        ON task_wakeups(task_id, reason, source_id, attempt);
+      CREATE INDEX IF NOT EXISTS idx_task_wakeups_pending
+        ON task_wakeups(status, available_at, created_at);
     `);
     this.ensureColumn('delegation_json', 'TEXT');
     this.ensureColumn('depth', 'INTEGER');
@@ -1210,6 +1237,97 @@ export class SQLiteTaskStore implements TaskStore {
     return row ? this.approvalFromRow(row) : null;
   }
 
+  async createWakeup(input: TaskWakeupInput): Promise<TaskWakeupRecord> {
+    const existing = this.db.prepare(`
+      SELECT * FROM task_wakeups
+      WHERE task_id = ? AND reason = ? AND source_id = ? AND attempt = ?
+    `).get(input.taskId, input.reason, input.sourceId, input.attempt) as any;
+    if (existing) return this.wakeupFromRow(existing);
+
+    const now = Date.now();
+    const id = input.id ?? newWakeupId();
+    const availableAt = input.availableAt ?? now;
+    this.db.prepare(`
+      INSERT INTO task_wakeups (
+        id, task_id, reason, source_id, attempt, status, available_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+    `).run(id, input.taskId, input.reason, input.sourceId, input.attempt, availableAt, now);
+    this.insertEvent(input.taskId, 'task-wakeup-enqueued', {
+      wakeupId: id,
+      reason: input.reason,
+      sourceId: input.sourceId,
+      attempt: input.attempt,
+    }, now);
+    const row = this.db.prepare(`SELECT * FROM task_wakeups WHERE id = ?`).get(id) as any;
+    return this.wakeupFromRow(row);
+  }
+
+  async listPendingWakeups(limit = 20): Promise<TaskWakeupRecord[]> {
+    const now = Date.now();
+    const rows = this.db.prepare(`
+      SELECT * FROM task_wakeups
+      WHERE status = 'pending' AND available_at <= ?
+      ORDER BY created_at ASC
+      LIMIT 200
+    `).all(now) as any[];
+    return rows
+      .map(row => this.wakeupFromRow(row))
+      .sort((a, b) => wakeupPriority(a.reason) - wakeupPriority(b.reason))
+      .slice(0, Math.max(1, limit));
+  }
+
+  async claimWakeup(wakeupId: string, workerId: string): Promise<boolean> {
+    const now = Date.now();
+    const result = this.db.prepare(`
+      UPDATE task_wakeups
+      SET status = 'claimed', claimed_by = ?, claimed_at = ?
+      WHERE id = ? AND status = 'pending' AND available_at <= ?
+    `).run(workerId, now, wakeupId, now) as any;
+    return Number(result?.changes ?? 0) === 1;
+  }
+
+  async releaseWakeup(wakeupId: string, delayMs = 1_000): Promise<boolean> {
+    const now = Date.now();
+    const result = this.db.prepare(`
+      UPDATE task_wakeups
+      SET status = 'pending', claimed_by = NULL, claimed_at = NULL, available_at = ?
+      WHERE id = ? AND status = 'claimed'
+    `).run(now + Math.max(0, delayMs), wakeupId) as any;
+    return Number(result?.changes ?? 0) === 1;
+  }
+
+  async consumeWakeup(wakeupId: string): Promise<boolean> {
+    const result = this.db.prepare(`
+      UPDATE task_wakeups
+      SET status = 'consumed', consumed_at = ?, claimed_by = NULL
+      WHERE id = ? AND status IN ('pending', 'claimed')
+    `).run(Date.now(), wakeupId) as any;
+    return Number(result?.changes ?? 0) === 1;
+  }
+
+  async listWakeups(taskId: string): Promise<TaskWakeupRecord[]> {
+    const rows = this.db.prepare(`
+      SELECT * FROM task_wakeups WHERE task_id = ? ORDER BY created_at ASC
+    `).all(taskId) as any[];
+    return rows.map(row => this.wakeupFromRow(row));
+  }
+
+  private wakeupFromRow(row: any): TaskWakeupRecord {
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      reason: row.reason as WakeupReason,
+      sourceId: row.source_id,
+      attempt: row.attempt,
+      status: row.status as WakeupStatus,
+      claimedBy: row.claimed_by ?? undefined,
+      claimedAt: row.claimed_at ?? undefined,
+      consumedAt: row.consumed_at ?? undefined,
+      availableAt: row.available_at,
+      createdAt: row.created_at,
+    };
+  }
+
   private approvalFromRow(row: any): TaskApprovalRecord {
     return {
       id: row.id,
@@ -1922,6 +2040,9 @@ export class SQLiteTaskStore implements TaskStore {
       const ids = rows.map(row => row.id);
       this.db.prepare(`
         DELETE FROM task_processes WHERE task_id IN (${placeholders})
+      `).run(...ids);
+      this.db.prepare(`
+        DELETE FROM task_wakeups WHERE task_id IN (${placeholders})
       `).run(...ids);
     }
     this.db.prepare(`

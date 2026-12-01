@@ -580,6 +580,18 @@ async function decideApprovalCommand(
   }
   console.log(`${status === 'allowed' ? '✅ 已' : '🚫 已'}${verb}审批 ${approval.id.slice(0, 8)}（${approval.tool ?? approval.kind}）`);
 
+  // P3-D：把决策登记成唤醒事件；即使本进程随后退出，下次启动也能恢复。
+  try {
+    await deps.taskStore.createWakeup({
+      taskId: approval.taskId,
+      reason: status === 'allowed' ? 'approval_granted' : 'approval_rejected',
+      sourceId: approval.id,
+      attempt: approval.attempt,
+    });
+  } catch {
+    // 唤醒登记失败不影响决策本身；resume 仍会尝试推进。
+  }
+
   const task = await deps.taskStore.getTask(approval.taskId);
   if (!task) {
     console.log('任务已不存在，审批决定已持久化。');

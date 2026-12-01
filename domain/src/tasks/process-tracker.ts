@@ -79,6 +79,20 @@ export class DurableProcessTracker {
     if (!changed) return false;
     const record = await this.deps.store.getProcess(processId);
     if (record) {
+      // P3-D：进程终态落库后登记唤醒；幂等键是 (taskId, process_completed, processId, attempt)
+      try {
+        await this.deps.store.createWakeup({
+          taskId: record.taskId,
+          reason: 'process_completed',
+          sourceId: processId,
+          attempt: record.attempt,
+        });
+      } catch (error) {
+        this.deps.notify?.(record.taskId, 'wakeup-error', {
+          processId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       this.deps.notify?.(
         record.taskId,
         record.status === 'completed'

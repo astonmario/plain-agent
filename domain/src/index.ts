@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Agent Core 统一导出
  */
 
@@ -92,6 +92,8 @@ export {
   ApprovalRequiredError,
   isApprovalRequiredError,
   describeApproval,
+  WakeupCoordinator,
+  wakeupPriority,
 } from './tasks';
 
 export type {

@@ -3,6 +3,7 @@ export * from './checkpoints';
 export * from './verification';
 export * from './processes';
 export * from './approvals';
+export * from './wakeup';
 export * from './store';
 export * from './transitions';
 export { MemoryTaskStore } from './memory';

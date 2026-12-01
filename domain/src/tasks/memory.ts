@@ -22,6 +22,11 @@ import type {
   TaskApprovalRequest,
 } from './approvals';
 import { approvalExpiresAt, isPendingApproval, newApprovalId } from './approvals';
+import type {
+  TaskWakeupInput,
+  TaskWakeupRecord,
+} from './wakeup';
+import { newWakeupId, wakeupPriority } from './wakeup';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 
@@ -47,6 +52,7 @@ export class MemoryTaskStore implements TaskStore {
   private verifications = new Map<string, TaskVerificationRecord>();
   private processes = new Map<string, TaskProcessRecord>();
   private approvals = new Map<string, TaskApprovalRecord>();
+  private wakeups = new Map<string, TaskWakeupRecord>();
   private nextSeq = 1;
 
   async createTask(task: TaskRecord): Promise<void> {
@@ -1075,6 +1081,83 @@ export class MemoryTaskStore implements TaskStore {
     return record ? clone(record) : null;
   }
 
+  async createWakeup(input: TaskWakeupInput): Promise<TaskWakeupRecord> {
+    const existing = [...this.wakeups.values()].find(record =>
+      record.taskId === input.taskId &&
+      record.reason === input.reason &&
+      record.sourceId === input.sourceId &&
+      record.attempt === input.attempt,
+    );
+    if (existing) return clone(existing);
+
+    const now = Date.now();
+    const record: TaskWakeupRecord = {
+      id: input.id ?? newWakeupId(),
+      taskId: input.taskId,
+      reason: input.reason,
+      sourceId: input.sourceId,
+      attempt: input.attempt,
+      status: 'pending',
+      availableAt: input.availableAt ?? now,
+      createdAt: now,
+    };
+    this.wakeups.set(record.id, record);
+    await this.appendEvent(input.taskId, 'task-wakeup-enqueued', {
+      wakeupId: record.id,
+      reason: record.reason,
+      sourceId: record.sourceId,
+      attempt: record.attempt,
+    });
+    return clone(record);
+  }
+
+  async listPendingWakeups(limit = 20): Promise<TaskWakeupRecord[]> {
+    const now = Date.now();
+    return [...this.wakeups.values()]
+      .filter(record => record.status === 'pending' && record.availableAt <= now)
+      .sort((a, b) =>
+        wakeupPriority(a.reason) - wakeupPriority(b.reason) || a.createdAt - b.createdAt,
+      )
+      .slice(0, Math.max(1, limit))
+      .map(clone);
+  }
+
+  async claimWakeup(wakeupId: string, workerId: string): Promise<boolean> {
+    const now = Date.now();
+    const record = this.wakeups.get(wakeupId);
+    if (!record || record.status !== 'pending' || record.availableAt > now) return false;
+    record.status = 'claimed';
+    record.claimedBy = workerId;
+    record.claimedAt = now;
+    return true;
+  }
+
+  async releaseWakeup(wakeupId: string, delayMs = 1_000): Promise<boolean> {
+    const record = this.wakeups.get(wakeupId);
+    if (!record || record.status !== 'claimed') return false;
+    record.status = 'pending';
+    record.claimedBy = undefined;
+    record.claimedAt = undefined;
+    record.availableAt = Date.now() + Math.max(0, delayMs);
+    return true;
+  }
+
+  async consumeWakeup(wakeupId: string): Promise<boolean> {
+    const record = this.wakeups.get(wakeupId);
+    if (!record || (record.status !== 'pending' && record.status !== 'claimed')) return false;
+    record.status = 'consumed';
+    record.consumedAt = Date.now();
+    record.claimedBy = undefined;
+    return true;
+  }
+
+  async listWakeups(taskId: string): Promise<TaskWakeupRecord[]> {
+    return [...this.wakeups.values()]
+      .filter(record => record.taskId === taskId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(clone);
+  }
+
   async appendEvent(taskId: string, type: string, data: unknown): Promise<TaskEventRecord> {
     const event: TaskEventRecord = {
       seq: this.nextSeq++,
@@ -1117,6 +1200,9 @@ export class MemoryTaskStore implements TaskStore {
         for (const approval of [...this.approvals.values()]) {
           if (approval.taskId === task.id) this.approvals.delete(approval.id);
         }
+        for (const wakeup of [...this.wakeups.values()]) {
+          if (wakeup.taskId === task.id) this.wakeups.delete(wakeup.id);
+        }
       }
     }
   }
@@ -1128,6 +1214,7 @@ export class MemoryTaskStore implements TaskStore {
     this.verifications.clear();
     this.processes.clear();
     this.approvals.clear();
+    this.wakeups.clear();
     this.nextSeq = 1;
   }
 }

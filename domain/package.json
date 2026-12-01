@@ -35,6 +35,7 @@
     "test:verification:crash": "tsx test/test-task-verification-crash.ts",
     "test:process": "tsx test/test-task-process-recovery.ts",
     "test:approval": "tsx test/test-task-approval.ts",
+    "test:wakeup": "tsx test/test-task-wakeup.ts",
     "test:prefs": "tsx test/test-session-preferences.ts",
     "test:usage": "tsx test/test-usage.ts",
     "test:subagent": "tsx test/test-subagent-runtime.ts",

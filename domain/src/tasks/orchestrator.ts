@@ -16,6 +16,8 @@ import { runVerificationCheck, type VerificationCheckRunner } from './verificati
 import { observeTaskProcesses } from './process-tracker';
 import { formatProcessResults } from './processes';
 import type { TaskProcessRecord } from './processes';
+import { WakeupCoordinator } from './wakeup';
+import type { TaskWakeupInput } from './wakeup';
 
 /** waiting_process 期间返回给调用方的占位文本（不是任务结果）。 */
 const WAITING_PROCESS_TEXT =
@@ -46,6 +48,12 @@ export interface TaskOrchestratorConfig {
   processObservationIntervalMs?: number;
   /** P3-B：判定 unknown 前的宽限窗口，吸收「已退出但 terminal 尚未落库」的瞬间。 */
   processGraceMs?: number;
+  /** P3-D：唤醒器轮询间隔（事件驱动之外的安全网），默认 1.5s。 */
+  wakeupIntervalMs?: number;
+  /** P3-D：条件不满足时的重试延迟，默认 2s。 */
+  wakeupRetryDelayMs?: number;
+  /** P3-D：是否启用后台唤醒器（默认 true，测试可关）。 */
+  enableWakeups?: boolean;
   createAgent: (sessionId: string) => PlainAgent;
   prepareAgent?: (agent: PlainAgent, sessionId: string, taskId: string) => Promise<void>;
 }
@@ -96,6 +104,8 @@ export class TaskOrchestrator extends EventEmitter {
   private processTimer?: ReturnType<typeof setTimeout>;
   /** 避免同一个任务被并发探测/唤醒 */
   private readonly observing = new Set<string>();
+  /** P3-D：统一唤醒器（懒创建） */
+  private wakeups?: WakeupCoordinator;
 
   constructor(private readonly config: TaskOrchestratorConfig) {
     super();
@@ -222,6 +232,12 @@ export class TaskOrchestrator extends EventEmitter {
     }
     const expired = await this.config.taskStore.recoverExpiredTasks();
     await this.config.taskStore.expireApprovals();
+    // P3-D：先把已登记的外部事件（进程结束 / 审批决策）处理掉，
+    // 这样下面的根任务扫描看到的就是最新状态。
+    if (this.config.enableWakeups !== false) {
+      await this.getWakeups().drain();
+      this.getWakeups().start(this.config.wakeupIntervalMs ?? 1_500);
+    }
     const allTasks = await this.config.taskStore.listTasks();
     const roots = allTasks.filter(task =>
       task.parentId === undefined &&
@@ -379,6 +395,7 @@ export class TaskOrchestrator extends EventEmitter {
       clearTimeout(this.processTimer);
       this.processTimer = undefined;
     }
+    this.wakeups?.stop();
   }
 
   async getTask(taskId: string): Promise<TaskRecord | null> {
@@ -452,6 +469,7 @@ export class TaskOrchestrator extends EventEmitter {
       open: open.map(record => record.callId),
     });
     this.scheduleProcessObservation();
+    this.startWakeups();
     return true;
   }
 
@@ -535,6 +553,43 @@ export class TaskOrchestrator extends EventEmitter {
       callIds: records.map(record => record.callId),
       attempt: records[0]?.attempt,
     });
+  }
+
+  private startWakeups(): void {
+    if (this.config.enableWakeups === false) return;
+    this.getWakeups().start(this.config.wakeupIntervalMs ?? 1_500);
+  }
+
+  /**
+   * P3-D：统一唤醒器。所有推进都走 resume()，唤醒器自己不做业务执行。
+   */
+  private getWakeups(): WakeupCoordinator {
+    this.wakeups ??= new WakeupCoordinator({
+      store: this.config.taskStore,
+      workerId: this.workerId,
+      resume: (taskId) => this.resume(taskId),
+      notify: (taskId, type, data) => this.emit('task-event', { taskId, type, data }),
+      retryDelayMs: this.config.wakeupRetryDelayMs ?? 2_000,
+    });
+    return this.wakeups;
+  }
+
+  /**
+   * 供宿主（CLI/Desktop/Server）在外部事件发生时主动登记唤醒：
+   * 进程结束、审批决策、子任务完成等。幂等，重复调用不会重复唤醒。
+   */
+  async notifyWakeup(input: TaskWakeupInput): Promise<void> {
+    if (this.config.enableWakeups === false) return;
+    await this.getWakeups().enqueue(input);
+    this.getWakeups().start(this.config.wakeupIntervalMs ?? 1_500);
+  }
+
+  /** 立即处理一轮唤醒（测试与手动排查用）。 */
+  async drainWakeups(): Promise<{ processed: number; dropped: number; waiting: number; failed: number }> {
+    if (this.config.enableWakeups === false) {
+      return { processed: 0, dropped: 0, waiting: 0, failed: 0 };
+    }
+    return this.getWakeups().drain();
   }
 
   private scheduleProcessObservation(): void {
@@ -720,6 +775,7 @@ export class TaskOrchestrator extends EventEmitter {
               attempt: claimed.attempt,
             });
             this.emit('task-waiting-user', { taskId, approvalId: turn.approvalId });
+            this.startWakeups();
             return WAITING_USER_TEXT;
           }
           if (turn.status === 'blocked') {

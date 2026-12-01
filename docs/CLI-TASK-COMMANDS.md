@@ -81,7 +81,9 @@ pnpm cli task approve 3f2a1b9c --no-resume   # 只记录决定，稍后手动 re
 - 审批绑定 `(taskId, attempt, callId)`：新 attempt 不会消费旧审批；
 - 同一审批只能决策一次；
 - 24 小时未决定会过期（`approval-expired` 事件），过期后 `approve` 提示「未生效」；
-- 恢复时复用**同一个** tool call（不重新生成 callId），所以批准后执行的就是当初那个命令。
+- 恢复时复用**同一个** tool call（不重新生成 callId），所以批准后执行的就是当初那个命令；
+- 决策会同时登记一条持久化唤醒（`approval_granted` / `approval_rejected`），
+  即使本次 CLI 进程在恢复前退出，下次启动 `recover()` 也会把任务推进下去。
 
 ## 测试
 

@@ -689,7 +689,7 @@ pnpm --filter @plain-agent/domain test:subagent  passed（33）
 ### 12.5 仍未实现
 
 - P3-C：审批与 `ask_question` 的 `waiting_user` 持久化 → 权限路径已落地，见 §13；
-- P3-D：统一事件唤醒器（把当前轮询换成事件驱动，并覆盖 `child_completed` / `approval_*`）；
+- P3-D：统一事件唤醒器 → 已落地，见 §14；
 - P3-E：Desktop 任务 UI、Server 任务 API。CLI 侧已落地
   `task list/status/resume/cancel/approvals/approve/reject`，见 `docs/CLI-TASK-COMMANDS.md`；
 - P3-F：Cron / Heartbeat。
@@ -746,8 +746,8 @@ tool needs approval (permissionMode='ask' + dangerous + 有 TaskStore)
 
 1. **只接入了 permission 路径**：`ask_question`（question 类）仍是进程内 `registerInteraction`，进程重启会丢。
    表结构、`kind='question'`、`questionsJson`/`answerJson` 已经预留，接线在下一批（需要 loop 层把「工具在等回答」也变成可 park 的边界）。
-2. **没有自动唤醒器**：decide 之后由调用方（CLI approve、或重启时 `recover()`）触发 `resume()`。
-   这与 P3-B 的 5s 轮询同属「P3-D 统一唤醒器」要收掉的部分。
+2. **决策后由唤醒器推进**：`decideApproval` 之后由调用方登记 `approval_granted/approval_rejected` 唤醒，
+   唤醒器 drain 时统一调用 `resume()`（见 §14）。
 3. **CLI 是当前唯一审批入口**：Desktop 侧还没有审批 UI，所以桌面端 `permissionMode='ask'` 的任务会停在 `waiting_user`，
    需要用 CLI 或后续的任务面板处理。
 
@@ -761,4 +761,61 @@ pnpm --filter @plain-agent/domain test:process      passed
 pnpm --filter @plain-agent/domain test:tasks        passed
 pnpm --filter @plain-agent/domain test:loop         passed
 pnpm --filter @plain-agent/domain test:subagent     passed（33）
+```
+
+---
+
+## 14. P3-D 实施状态（2026-12-01，统一唤醒器）
+
+外部事件（进程结束 / 审批决策）不再靠各自调用方硬编码 `resume()`，而是统一登记成持久化唤醒，
+由 `WakeupCoordinator` 判定条件后推进。
+
+### 14.1 已落地
+
+| 能力 | 位置 |
+|---|---|
+| 唤醒模型、优先级、`WakeupCoordinator` | `domain/src/tasks/wakeup.ts` |
+| `task_wakeups` 表 + `(task_id, reason, source_id, attempt)` 唯一索引 | `domain/src/tasks/sqlite.ts` |
+| Store 契约：`createWakeup` / `listPendingWakeups` / `claimWakeup` / `releaseWakeup` / `consumeWakeup` / `listWakeups` | `domain/src/tasks/store.ts` |
+| Memory 等价实现 | `domain/src/tasks/memory.ts` |
+| 进程终态落库后自动登记 `process_completed` | `domain/src/tasks/process-tracker.ts` |
+| 编排器 `notifyWakeup()` / `drainWakeups()`，`recover()` 先 drain 再扫任务 | `domain/src/tasks/orchestrator.ts` |
+| CLI `approve/reject` 登记 `approval_granted/approval_rejected` | `cli/src/commands/task.ts` |
+| 测试 `test:wakeup`（Memory + SQLite） | `domain/test/test-task-wakeup.ts` |
+
+### 14.2 语义
+
+```text
+事件 -> createWakeup（幂等）-> pending
+drain: claimWorker -> 判定
+  resume  条件满足  -> resume() -> consume
+  wait    条件不满足 -> release(available_at = now + retryDelay) 不消耗 attempt
+  drop    任务终态/已不在等待 -> consume
+```
+
+- 幂等键：`(taskId, reason, sourceId, attempt)`；同一事件重复登记不会重复唤醒；
+- 优先级：`approval_granted` > `approval_rejected` > `process_completed` > `child_completed` > `lease_expired` > `manual`；
+- 判定条件：审批看是否还有 pending，进程看是否还有 open process，子任务看是否还有 queued/running；
+- 手动唤醒同样受条件约束（不能绕过未满足的等待）；
+- resume 抛错时释放回 pending，事件不丢；
+- 唤醒器自己不执行 Agent，只调用编排器 `resume()`；`claimed` 带 worker + `available_at` guard，多 worker 不重复处理。
+
+### 14.3 与计划的偏差
+
+1. **仍是「登记 + 轮询 drain」而不是纯推送**：事件发生时只做 enqueue，`WakeupCoordinator` 按
+   `wakeupIntervalMs`（默认 1.5s）drain。真正的事件推送需要宿主（Desktop/Server）在进程内保持长连接，
+   当前 CLI 每次命令都是短进程，轮询是唯一可靠形态。
+2. **`child_completed` / `lease_expired` 只有判定没有生产者**：子任务完成仍走 `SubagentRuntime` 自己的唤醒，
+   租约恢复仍走 `recoverExpiredTasks()`；两者都能被统一进唤醒器，但没有新的生产者在用，先不接线。
+3. **P3-B 的 5s 进程观察保留为安全网**：它与 `process_completed` 唤醒并存，`wakeProcessWait` 的
+   `status='waiting_process'` guard 让两者不会重复推进。
+
+### 14.4 验收
+
+```text
+pnpm -r typecheck                                passed
+domain test:wakeup                               passed（memory + sqlite，8 组）
+domain test:approval / test:process / test:tasks  passed
+cli test:task                                    37/37
+domain test:loop / test:subagent                 passed
 ```

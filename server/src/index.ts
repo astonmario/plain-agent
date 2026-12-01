@@ -137,7 +137,15 @@ function createAgent(sessionId: string): AgentRuntime {
   });
 }
 
-const manager = new AgentManager({ storage, createAgent, taskStore, workspaceRoot: workspace });
+const manager = new AgentManager({
+  storage,
+  createAgent,
+  taskStore,
+  workspaceRoot: workspace,
+  // P2-C：可选的调度池。默认关闭，保持单进程直跑语义；
+  // 多 worker 部署时用 WORKER_POOL_SLOTS 打开，由池统一领取排队/过期任务。
+  workerPool: { slots: Number(process.env.WORKER_POOL_SLOTS) || 0 },
+});
 
 // ---- 监听地址与远程鉴权 ----
 
@@ -170,9 +178,11 @@ const portArg = process.argv.find((a) => a.startsWith('--port='));
 const port = portArg ? Number(portArg.split('=')[1]) : Number(process.env.PORT) || 3000;
 
 // 接管上次进程遗留的可恢复任务（租约过期 / 排队 / verifying）
-void manager.recoverTasks().catch((error) => {
-  console.error('Failed to recover persisted tasks:', error);
-});
+void manager.recoverTasks()
+  .then(() => manager.startWorkerPool())
+  .catch((error) => {
+    console.error('Failed to recover persisted tasks:', error);
+  });
 
 /** 列出可用的局域网地址，手机填其中一个 */
 function lanAddresses(): string[] {

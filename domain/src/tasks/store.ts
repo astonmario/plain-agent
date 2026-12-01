@@ -19,6 +19,11 @@ import type {
   VerificationCheckOutcome,
   VerificationCheckSeed,
 } from './verification';
+import type {
+  WorkerHeartbeatPatch,
+  WorkerRecord,
+  WorkerRegistration,
+} from './workers';
 
 export type TaskTerminalStatus = 'completed' | 'failed' | 'cancelled';
 
@@ -183,6 +188,18 @@ export interface TaskStore {
   ): Promise<'completed' | 'failed' | null>;
 
   deleteTasksBySession(sessionId: string): Promise<void>;
+
+  // ---- P2：Worker 注册表 ----
+
+  /** 注册或重启同名 worker：刷新心跳与槽位，保留首次 startedAt。 */
+  registerWorker(registration: WorkerRegistration): Promise<WorkerRecord>;
+  /** 写入心跳并可选更新槽位/能力；未注册的 worker 返回 false。 */
+  heartbeatWorker(workerId: string, patch?: WorkerHeartbeatPatch): Promise<boolean>;
+  getWorker(workerId: string): Promise<WorkerRecord | null>;
+  /** 按最近心跳升序返回；给出 ttlMs 时只返回未失联的 worker。 */
+  listWorkers(opts?: { ttlMs?: number; now?: number }): Promise<WorkerRecord[]>;
+  /** 删除心跳超时的 worker 记录，返回条数。 */
+  pruneWorkers(ttlMs: number, now?: number): Promise<number>;
 
   // ---- P3-B：后台进程持久化观察 ----
 

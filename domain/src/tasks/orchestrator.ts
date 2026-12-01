@@ -440,6 +440,24 @@ export class TaskOrchestrator extends EventEmitter {
     return [...this.active.keys()];
   }
 
+  /**
+   * P2-C：执行一个已经由本 worker 领取的租约（WorkerPool 专用）。
+   *
+   * 不能再走 run()/resume()：那条路径会重新 claim，把同一次执行算成新的 attempt。
+   * attempt 必须与租约一致，execute 的 fencing 校验才有意义。
+   */
+  async runLeased(taskId: string, attempt: number): Promise<string> {
+    const current = this.active.get(taskId);
+    if (current) return current;
+    const execution = this.execute(taskId, undefined, true, attempt);
+    this.active.set(taskId, execution);
+    const clearActive = () => {
+      if (this.active.get(taskId) === execution) this.active.delete(taskId);
+    };
+    void execution.then(clearActive, clearActive);
+    return execution;
+  }
+
   /** Stop lease renewals without changing task state, for process shutdown. */
   shutdown(): void {
     for (const taskId of this.renewTimers.keys()) {

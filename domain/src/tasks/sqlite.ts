@@ -29,6 +29,11 @@ import type {
   WakeupStatus,
 } from './wakeup';
 import { newWakeupId, wakeupPriority } from './wakeup';
+import type {
+  WorkerHeartbeatPatch,
+  WorkerRecord,
+  WorkerRegistration,
+} from './workers';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 const CLAIMABLE_STATUSES = ['queued', 'running'] as const;
@@ -210,6 +215,18 @@ export class SQLiteTaskStore implements TaskStore {
         ON task_wakeups(task_id, reason, source_id, attempt);
       CREATE INDEX IF NOT EXISTS idx_task_wakeups_pending
         ON task_wakeups(status, available_at, created_at);
+
+      CREATE TABLE IF NOT EXISTS task_workers (
+        worker_id TEXT PRIMARY KEY,
+        capabilities_json TEXT NOT NULL,
+        slots INTEGER NOT NULL,
+        active INTEGER NOT NULL DEFAULT 0,
+        started_at INTEGER NOT NULL,
+        heartbeat_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_workers_heartbeat
+        ON task_workers(heartbeat_at);
     `);
     this.ensureColumn('delegation_json', 'TEXT');
     this.ensureColumn('depth', 'INTEGER');
@@ -2152,6 +2169,99 @@ export class SQLiteTaskStore implements TaskStore {
            SELECT root_id FROM tasks WHERE session_id = ?
          )
     `).run(sessionId, sessionId);
+  }
+
+  async registerWorker(registration: WorkerRegistration): Promise<WorkerRecord> {
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO task_workers (
+        worker_id, capabilities_json, slots, active, started_at, heartbeat_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(worker_id) DO UPDATE SET
+        capabilities_json = excluded.capabilities_json,
+        slots = excluded.slots,
+        active = excluded.active,
+        heartbeat_at = excluded.heartbeat_at
+    `).run(
+      registration.workerId,
+      encode(registration.capabilities),
+      registration.slots,
+      registration.active,
+      now,
+      now,
+    );
+    const record = await this.getWorker(registration.workerId);
+    if (!record) {
+      throw new Error(`Worker registration was not persisted: ${registration.workerId}`);
+    }
+    return record;
+  }
+
+  async heartbeatWorker(
+    workerId: string,
+    patch: WorkerHeartbeatPatch = {},
+  ): Promise<boolean> {
+    const columns = ['heartbeat_at = ?'];
+    const values: unknown[] = [Date.now()];
+    if (patch.capabilities) {
+      columns.push('capabilities_json = ?');
+      values.push(encode(patch.capabilities));
+    }
+    if (patch.slots !== undefined) {
+      columns.push('slots = ?');
+      values.push(patch.slots);
+    }
+    if (patch.active !== undefined) {
+      columns.push('active = ?');
+      values.push(patch.active);
+    }
+    values.push(workerId);
+    const result = this.db.prepare(`
+      UPDATE task_workers SET ${columns.join(', ')} WHERE worker_id = ?
+    `).run(...values) as any;
+    return Number(result?.changes ?? 0) === 1;
+  }
+
+  async getWorker(workerId: string): Promise<WorkerRecord | null> {
+    const row = this.db.prepare(`
+      SELECT * FROM task_workers WHERE worker_id = ?
+    `).get(workerId) as any;
+    return row ? this.workerFromRow(row) : null;
+  }
+
+  async listWorkers(
+    opts: { ttlMs?: number; now?: number } = {},
+  ): Promise<WorkerRecord[]> {
+    const params: unknown[] = [];
+    let where = '';
+    if (opts.ttlMs !== undefined) {
+      where = 'WHERE heartbeat_at > ?';
+      params.push((opts.now ?? Date.now()) - opts.ttlMs);
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM task_workers
+      ${where}
+      ORDER BY heartbeat_at ASC, worker_id ASC
+    `).all(...params) as any[];
+    return rows.map(row => this.workerFromRow(row));
+  }
+
+  async pruneWorkers(ttlMs: number, now = Date.now()): Promise<number> {
+    const result = this.db.prepare(`
+      DELETE FROM task_workers WHERE heartbeat_at <= ?
+    `).run(now - ttlMs) as any;
+    return Number(result?.changes ?? 0);
+  }
+
+  private workerFromRow(row: any): WorkerRecord {
+    return {
+      workerId: row.worker_id,
+      capabilities: JSON.parse(row.capabilities_json),
+      slots: row.slots,
+      active: row.active,
+      startedAt: row.started_at,
+      heartbeatAt: row.heartbeat_at,
+    };
   }
 
   private fromRow(row: any): TaskRecord {

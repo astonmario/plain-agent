@@ -27,6 +27,12 @@ import type {
   TaskWakeupRecord,
 } from './wakeup';
 import { newWakeupId, wakeupPriority } from './wakeup';
+import type {
+  WorkerHeartbeatPatch,
+  WorkerRecord,
+  WorkerRegistration,
+} from './workers';
+import { isWorkerAlive } from './workers';
 
 export const DEFAULT_TASK_LEASE_MS = 60_000;
 
@@ -53,6 +59,7 @@ export class MemoryTaskStore implements TaskStore {
   private processes = new Map<string, TaskProcessRecord>();
   private approvals = new Map<string, TaskApprovalRecord>();
   private wakeups = new Map<string, TaskWakeupRecord>();
+  private workers = new Map<string, WorkerRecord>();
   private nextSeq = 1;
 
   async createTask(task: TaskRecord): Promise<void> {
@@ -1208,6 +1215,59 @@ export class MemoryTaskStore implements TaskStore {
       .filter(record => record.taskId === taskId)
       .sort((a, b) => a.createdAt - b.createdAt)
       .map(clone);
+  }
+
+  async registerWorker(registration: WorkerRegistration): Promise<WorkerRecord> {
+    const now = Date.now();
+    const existing = this.workers.get(registration.workerId);
+    const record: WorkerRecord = {
+      workerId: registration.workerId,
+      capabilities: clone(registration.capabilities),
+      slots: registration.slots,
+      active: registration.active,
+      startedAt: existing?.startedAt ?? now,
+      heartbeatAt: now,
+    };
+    this.workers.set(record.workerId, record);
+    return clone(record);
+  }
+
+  async heartbeatWorker(
+    workerId: string,
+    patch: WorkerHeartbeatPatch = {},
+  ): Promise<boolean> {
+    const record = this.workers.get(workerId);
+    if (!record) return false;
+    if (patch.capabilities) record.capabilities = clone(patch.capabilities);
+    if (patch.slots !== undefined) record.slots = patch.slots;
+    if (patch.active !== undefined) record.active = patch.active;
+    record.heartbeatAt = Date.now();
+    return true;
+  }
+
+  async getWorker(workerId: string): Promise<WorkerRecord | null> {
+    const record = this.workers.get(workerId);
+    return record ? clone(record) : null;
+  }
+
+  async listWorkers(
+    opts: { ttlMs?: number; now?: number } = {},
+  ): Promise<WorkerRecord[]> {
+    const now = opts.now ?? Date.now();
+    return [...this.workers.values()]
+      .filter(record => opts.ttlMs === undefined || isWorkerAlive(record, now, opts.ttlMs))
+      .sort((a, b) => a.heartbeatAt - b.heartbeatAt || a.workerId.localeCompare(b.workerId))
+      .map(clone);
+  }
+
+  async pruneWorkers(ttlMs: number, now = Date.now()): Promise<number> {
+    let removed = 0;
+    for (const [workerId, record] of this.workers) {
+      if (isWorkerAlive(record, now, ttlMs)) continue;
+      this.workers.delete(workerId);
+      removed++;
+    }
+    return removed;
   }
 
   async appendEvent(taskId: string, type: string, data: unknown): Promise<TaskEventRecord> {

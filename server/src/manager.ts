@@ -26,6 +26,7 @@ import type {
   TaskVerificationRecord,
 } from '@plain-agent/domain';
 import { RuntimeHost, TaskOrchestrator, submitInteractionAnswer } from '@plain-agent/domain';
+import { TaskStoreQueue, WorkerPool, WorkerRegistry } from '@plain-agent/domain';
 import type { AgentRuntime } from '@plain-agent/domain';
 
 /** SSE 帧：seq 为会话累积事件历史下标，客户端用 since=seq 断线续传 */
@@ -85,12 +86,18 @@ export interface ManagerDeps {
   taskStore: TaskStore;
   /** 验证命令的工作目录；Server 未启用验证策略，仅作为编排器配置 */
   workspaceRoot?: string | (() => string);
+  /** P2-C：调度池；不传或 slots<=0 时保持现有的单进程直跑行为。 */
+  workerPool?: { slots?: number; pollIntervalMs?: number };
 }
 
 export class AgentManager {
   private readonly host: RuntimeHost;
   private readonly taskStore: TaskStore;
   private readonly orchestrator: TaskOrchestrator;
+  /** 本进程的 worker 身份：编排器的 fencing 校验与调度池的租约必须一致。 */
+  private readonly workerId = `server-${process.pid}`;
+  private readonly workerRegistry: WorkerRegistry;
+  private readonly workerPool: WorkerPool | null;
 
   private readonly taskFrames: TaskFrame[] = [];
   private readonly taskSubscribers = new Set<(frame: TaskFrame) => void>();
@@ -102,12 +109,31 @@ export class AgentManager {
     this.orchestrator = new TaskOrchestrator({
       taskStore: deps.taskStore,
       sessionStorage: deps.storage,
-      workerId: `server-${process.pid}`,
+      workerId: this.workerId,
       workspaceRoot: deps.workspaceRoot,
       // 编排器需要 PlainAgent 的 runTurn/resume；会话由 RuntimeHost 统一持有
       createAgent: (sessionId) => this.host.getOrCreateAgent(sessionId) as unknown as PlainAgent,
       prepareAgent: (agent) => agent.loadHistory().then(() => undefined),
     });
+
+    this.workerRegistry = new WorkerRegistry({ store: deps.taskStore });
+    const slots = deps.workerPool?.slots ?? 0;
+    this.workerPool = slots > 0
+      ? new WorkerPool({
+        workerId: this.workerId,
+        queue: new TaskStoreQueue(deps.taskStore),
+        slots,
+        pollIntervalMs: deps.workerPool?.pollIntervalMs,
+        registry: this.workerRegistry,
+        execute: async lease => {
+          // 执行仍由编排器负责：这里只交付已领取的租约，避免重复 claim 消耗 attempt。
+          await this.orchestrator.runLeased(lease.taskId, lease.attempt);
+        },
+        onError: (error) => {
+          console.error('Worker pool tick failed:', error);
+        },
+      })
+      : null;
 
     this.host = new RuntimeHost({
       storage: deps.storage,
@@ -230,7 +256,22 @@ export class AgentManager {
     await this.orchestrator.recover();
   }
 
+  /**
+   * P2-C：启动调度池。未配置 slots 时是空操作。
+   * 必须在 recoverTasks 之后调用：先接管遗留任务，再开始轮询领取。
+   */
+  async startWorkerPool(): Promise<void> {
+    if (!this.workerPool) return;
+    await this.workerRegistry.register({
+      workerId: this.workerId,
+      capabilities: { os: process.platform, sandbox: 'local-process' },
+      slots: this.workerPool.slots,
+    });
+    this.workerPool.start();
+  }
+
   shutdown(): void {
+    void this.workerPool?.stop();
     this.orchestrator.shutdown();
   }
 

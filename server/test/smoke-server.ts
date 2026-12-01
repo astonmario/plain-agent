@@ -101,6 +101,8 @@ const post = (app: ReturnType<typeof buildApp>, url: string, body: unknown) =>
       fake = new FakeAgent(sessionId);
       return fake;
     },
+    taskStore: storage.getTaskStore(),
+    workspaceRoot: process.cwd(),
   });
   const app = buildApp({
     manager,
@@ -168,6 +170,37 @@ const post = (app: ReturnType<typeof buildApp>, url: string, body: unknown) =>
   check('compact 200', resCompact.status === 200 && fake!.compressed === true);
   const resMsgs = await app.request(`/api/sessions/${sessionId}/messages`);
   check('messages 200', resMsgs.status === 200);
+
+  // ---- 长任务 API ----
+  const resTasks = await app.request('/api/tasks');
+  const { tasks } = await resTasks.json() as { tasks: { id: string; status: string }[] };
+  check('任务列表 200 且有记录', resTasks.status === 200 && tasks.length > 0, JSON.stringify(tasks.length));
+
+  const resDetail = await app.request(`/api/tasks/${tasks[0].id}`);
+  const detail = await resDetail.json() as { task?: { id: string }; events?: unknown[] };
+  check('任务详情带事件时间线', resDetail.status === 200 && detail.task?.id === tasks[0].id && Array.isArray(detail.events));
+
+  const resMissing = await app.request('/api/tasks/not-exist');
+  check('未知任务详情 404', resMissing.status === 404);
+
+  const resApprovals = await app.request('/api/tasks/approvals');
+  const { approvals } = await resApprovals.json() as { approvals: unknown[] };
+  check('待审批列表为空数组', resApprovals.status === 200 && Array.isArray(approvals) && approvals.length === 0);
+
+  const resBadDecision = await post(app, '/api/approvals/x/decision', { status: 'nope' });
+  check('审批决策校验 status', resBadDecision.status === 400);
+
+  const resTaskStream = await app.request('/api/tasks/stream?since=-1');
+  check('任务通知流是 SSE', resTaskStream.headers.get('content-type')?.includes('text/event-stream') ?? false);
+
+  const terminal = tasks.find((task) => task.status === 'completed' || task.status === 'cancelled');
+  if (terminal) {
+    const resResume = await post(app, `/api/tasks/${terminal.id}/resume`, {});
+    const resumed = await resResume.json() as { ok: boolean };
+    check('终态任务不可恢复', resResume.status === 200 && resumed.ok === false);
+  } else {
+    check('终态任务不可恢复', false, '没有终态任务可测');
+  }
 
   // 删除会话：agent 销毁
   const resDel = await app.request(`/api/sessions/${sessionId}`, { method: 'DELETE' });

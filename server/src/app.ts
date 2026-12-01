@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import type { SessionStorage } from '@plain-agent/domain';
 import { hasPendingInteraction } from '@plain-agent/domain';
 import { AgentManager, TERMINAL_EVENTS } from './manager';
-import type { StreamFrame } from './manager';
+import type { StreamFrame, TaskFrame } from './manager';
 import { createTokenGuard } from './auth';
 import { SettingsStore } from './settings';
 
@@ -171,11 +171,16 @@ export function buildApp(deps: AppDeps): Hono {
     return stream(c, async (s) => {
       for (const [k, v] of Object.entries(SSE_HEADERS)) c.header(k, v);
       let closed = false;
+      // 回调必须等到流真正结束：Hono 在回调 resolve 后就关流，
+      // 而任务执行是异步的，提前返回会把后续帧全部丢掉。
+      let resolveClosed: () => void = () => {};
+      const closedPromise = new Promise<void>((resolve) => { resolveClosed = resolve; });
       const finish = () => {
         if (closed) return;
         closed = true;
         clearInterval(keepalive);
         unsub?.();
+        resolveClosed();
       };
       const send = (frame: StreamFrame) => {
         if (closed) return;
@@ -197,6 +202,7 @@ export function buildApp(deps: AppDeps): Hono {
       for (const frame of manager.frames(sessionId)) {
         if (frame.seq >= startSeq && replayable(frame)) send(frame);
       }
+      await closedPromise;
     });
   });
 
@@ -212,11 +218,14 @@ export function buildApp(deps: AppDeps): Hono {
     return stream(c, async (s) => {
       for (const [k, v] of Object.entries(SSE_HEADERS)) c.header(k, v);
       let closed = false;
+      let resolveClosed: () => void = () => {};
+      const closedPromise = new Promise<void>((resolve) => { resolveClosed = resolve; });
       const finish = () => {
         if (closed) return;
         closed = true;
         clearInterval(keepalive);
         unsub?.();
+        resolveClosed();
       };
       const send = (frame: StreamFrame) => {
         if (closed) return;
@@ -235,6 +244,7 @@ export function buildApp(deps: AppDeps): Hono {
       for (const frame of manager.frames(sessionId)) {
         if (frame.seq >= start && replayable(frame)) send(frame);
       }
+      await closedPromise;
     });
   });
 
@@ -289,6 +299,76 @@ export function buildApp(deps: AppDeps): Hono {
   });
 
   app.get('/api/running', (c) => c.json({ running: manager.runningSessions() }));
+
+  // ---- 长任务（P3-E）：与 Desktop 共用同一套 TaskStore 语义 ----
+
+  app.get('/api/tasks', async (c) => {
+    const raw = c.req.query('limit');
+    const limit = raw === undefined || raw === '' ? 50 : Number(raw);
+    const tasks = await manager.listTasks(Number.isFinite(limit) ? limit : 50);
+    return c.json({ tasks });
+  });
+
+  // 注意：具体路径必须排在 /api/tasks/:taskId 之前，否则会被当作 taskId
+  app.get('/api/tasks/approvals', async (c) => c.json({ approvals: await manager.listPendingApprovals() }));
+
+  // 任务通知流：进程内 seq，重启后客户端重新拉列表即可
+  app.get('/api/tasks/stream', (c) => {
+    const sinceRaw = c.req.query('since');
+    const since = sinceRaw === undefined || sinceRaw === '' ? -1 : Number(sinceRaw);
+    const start = Number.isFinite(since) ? Math.max(0, Math.floor(since) + 1) : 0;
+
+    return stream(c, async (s) => {
+      for (const [k, v] of Object.entries(SSE_HEADERS)) c.header(k, v);
+      let closed = false;
+      let resolveClosed: () => void = () => {};
+      const closedPromise = new Promise<void>((resolve) => { resolveClosed = resolve; });
+      const finish = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(keepalive);
+        unsub();
+        resolveClosed();
+      };
+      const send = (frame: TaskFrame) => {
+        if (closed) return;
+        void s.write(`data: ${JSON.stringify(frame)}\n\n`);
+      };
+      const keepalive = setInterval(() => {
+        if (!closed) void s.write(': keepalive\n\n');
+      }, 15000);
+      c.req.raw.signal.addEventListener('abort', finish, { once: true });
+
+      // 先订阅再重放，中间无 await，不漏不重
+      const unsub = manager.subscribeTasks(send);
+      for (const frame of manager.taskFramesSince(start)) send(frame);
+      await closedPromise;
+    });
+  });
+
+  app.get('/api/tasks/:taskId', async (c) => {
+    const detail = await manager.getTaskDetail(c.req.param('taskId'));
+    return detail ? c.json(detail) : c.json({ error: 'Task not found' }, 404);
+  });
+
+  app.post('/api/tasks/:taskId/cancel', async (c) => {
+    const ok = await manager.cancelTask(c.req.param('taskId'));
+    return c.json({ ok });
+  });
+
+  app.post('/api/tasks/:taskId/resume', async (c) => {
+    return c.json(await manager.resumeTask(c.req.param('taskId')));
+  });
+
+  app.post('/api/approvals/:approvalId/decision', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const status = body?.status;
+    if (status !== 'allowed' && status !== 'denied') {
+      return c.json({ error: 'status 必须是 allowed 或 denied' }, 400);
+    }
+    const answer = Array.isArray(body?.answer) ? body.answer.map(String) : undefined;
+    return c.json(await manager.decideApproval(c.req.param('approvalId'), status, answer));
+  });
 
   // ---- 设置管理 ----
 

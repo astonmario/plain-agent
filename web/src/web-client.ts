@@ -4,8 +4,17 @@
  * 通过 HTTP 请求和 Server-Sent Events 与服务端通信
  */
 
-import type { AgentClient, AppSettings, SkillSummary, SkillDetail, StreamFrame } from './api-client';
+import type {
+  AgentClient,
+  AppSettings,
+  SkillSummary,
+  SkillDetail,
+  StreamFrame,
+  TaskActionResult,
+  TaskDetail,
+} from './api-client';
 import type { AgentEvent, Session, ChatMessage } from '@plain-agent/domain/types';
+import type { TaskApprovalRecord, TaskRecord } from '@plain-agent/domain';
 
 export class WebClient implements AgentClient {
   private baseUrl: string;
@@ -152,6 +161,50 @@ export class WebClient implements AgentClient {
       method: 'PUT',
       body: JSON.stringify(config),
     });
+  }
+
+  // ---- 长任务面板（P3-E）----
+
+  async listTasks(limit?: number): Promise<TaskRecord[]> {
+    const query = limit === undefined ? '' : `?limit=${limit}`;
+    const data = await this.fetch<{ tasks: TaskRecord[] }>(`/api/tasks${query}`);
+    return data.tasks;
+  }
+
+  async getTaskDetail(taskId: string): Promise<TaskDetail | null> {
+    try {
+      return await this.fetch<TaskDetail>(`/api/tasks/${encodeURIComponent(taskId)}`);
+    } catch {
+      // 任务不存在时服务端返回 404
+      return null;
+    }
+  }
+
+  async listPendingApprovals(): Promise<TaskApprovalRecord[]> {
+    const data = await this.fetch<{ approvals: TaskApprovalRecord[] }>('/api/tasks/approvals');
+    return data.approvals;
+  }
+
+  async decideApproval(
+    approvalId: string,
+    status: 'allowed' | 'denied',
+    answer?: string[],
+  ): Promise<TaskActionResult> {
+    return this.fetch(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ status, answer }),
+    });
+  }
+
+  async cancelTask(taskId: string): Promise<boolean> {
+    const data = await this.fetch<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: 'POST',
+    });
+    return data.ok;
+  }
+
+  async resumeTask(taskId: string): Promise<TaskActionResult> {
+    return this.fetch(`/api/tasks/${encodeURIComponent(taskId)}/resume`, { method: 'POST' });
   }
 
   // ---- 清理 ----

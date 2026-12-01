@@ -609,10 +609,10 @@ Lane E: Step 5（等待 Step 4）
 - [x] stale worker 无法覆盖新 attempt；
 - [x] Desktop/CLI 仍保持现有交互式兼容；
 - [x] SQLite/Memory、正常路径和崩溃恢复测试全部通过；
-- [ ] **Server API 只在共享 TaskStore 之上提供适配，不复制状态机。—— 未做（延期）**
+- [x] **Server API 只在共享 TaskStore 之上提供适配，不复制状态机。**（2026-12-01 完成，见 §17.1）
 
-> **状态（2026-12-01）：10/11 完成。** 唯一未完成的 #11（Server 任务 API）已明确延期，
-> 不阻塞本阶段收口；范围、影响和触发条件见 §17。
+> **状态（2026-12-01）：11/11 完成。** Server 侧已接入 `TaskOrchestrator`，
+> 提供 `/api/tasks*` 查询与操作端点、任务通知 SSE；实现与验收见 §17.1。
 
 ## 11. 建议的第一批 coding 任务
 
@@ -693,7 +693,7 @@ pnpm --filter @plain-agent/domain test:subagent  passed（33）
 
 - P3-C：审批与 `ask_question` 的 `waiting_user` 持久化 → 权限路径已落地，见 §13；
 - P3-D：统一事件唤醒器 → 已落地，见 §14；
-- P3-E：**Server 任务 API 未做（延期）**，见 §17；Desktop 任务面板与审批 UI 已落地，见 §15；
+- P3-E：Server 任务 API 已落地（见 §17.1）；Desktop 任务面板与审批 UI 见 §15；
   CLI 侧已落地 `task list/status/resume/cancel/approvals/approve/reject`，见 `docs/CLI-TASK-COMMANDS.md`；
 - P3-F：Cron / Heartbeat。
 
@@ -902,7 +902,7 @@ pnpm build（electron-vite）       passed
 
 ### 15.5 仍未实现
 
-- **Server 任务 API：未做（延期）**，见 §17；其余未实现项：
+- Server 任务 API 已落地（见 §17.1）；其余未实现项：
 - 全局审批角标/系统通知（面板内轮询，不弹通知）；
 - 任务面板的 Desktop 自动化测试（当前只有 typecheck + 构建验证，逻辑层由 domain 测试覆盖）。
 
@@ -954,41 +954,26 @@ pnpm -r typecheck                    passed
 
 ---
 
-## 17. 未做清单（明确延期，不是遗漏）
+## 17. 延期项清单
 
-以下能力**没有实现，且按决定延期**。它们不属于 P3-A ~ P3-D 的可靠性闭环，
-不影响 Desktop / CLI 上的任务、验证、审批、问答与恢复。
-
-### 17.1 Server 任务 API（§10 #11，未做）
+### 17.1 Server 任务 API（§10 #11，2026-12-01 完成）
 
 | 项 | 现状 |
 |---|---|
-| HTTP 任务端点（创建/查询/取消/恢复/审批决策） | ❌ 未实现 |
-| SSE 任务事件（订阅 TaskStore 事件、按 seq 续传） | ❌ 未实现 |
-| `AgentManager` 与任务状态机的关系 | 仍是**会话级内存队列**，重启不恢复 |
-| Web 端任务面板入口 | ❌ 不显示（`WebClient` 未实现 `listTasks` 等可选接口，`App.tsx` 自动隐藏） |
+| HTTP 任务端点（列表/详情/取消/恢复/审批决策） | ✅ `GET /api/tasks`、`GET /api/tasks/:id`、`GET /api/tasks/approvals`、`POST /api/approvals/:id/decision`、`POST /api/tasks/:id/cancel\|resume` |
+| SSE 任务事件 | ✅ `GET /api/tasks/stream?since=N`，帧为 `{seq, taskId, kind, at}`，seq 为进程内单调序号 |
+| `AgentManager` 与任务状态机的关系 | ✅ `/run`、`/queue` 经 `TaskOrchestrator` 执行；启动时 `recoverTasks()` 接管租约过期的任务 |
+| Web 端任务面板入口 | ✅ `WebClient` 实现 `listTasks/getTaskDetail/listPendingApprovals/decideApproval/cancelTask/resumeTask`，`App.tsx` 自动点亮入口 |
 
-**影响范围（只有这些）：**
+实现边界（与计划一致）：
 
-1. 通过 HTTP/SSE 使用 plain-agent 的客户端拿不到任务列表、时间线和审批；
-2. Server 进程重启后，正在会话里跑的任务不会恢复（CLI / Desktop 会恢复）；
-3. 浏览器端无法审批 `permissionMode='ask'` 的任务——必须在 Desktop 或 CLI 处理。
+- `server/src/manager.ts` 只做适配：任务状态、事件、检查点、验证、进程、审批、唤醒全部来自共享 `TaskStore`，不复制状态机；
+- Server 未启用验证策略（`verification` 为空），验证仍由 Desktop / CLI 按各自设置驱动；
+- 任务通知流是进程内 seq，Server 重启后 seq 归零；客户端重连后先拉一次列表/详情即可（权威状态在库里）；
+- 浏览器端审批写入 `decidedBy: 'server'`，与 `desktop` / `cli` 区分。
 
-**已经为它准备好的东西（做的时候不用重新设计）：**
-
-- `TaskStore` 全部能力（任务/事件/检查点/验证/进程/审批/唤醒）都在 domain，与传输层无关；
-- `TaskOrchestrator.observeWaitingProcesses()`、`notifyWakeup()`、`drainWakeups()` 已公开；
-- `AgentClient`（`web/src/api-client.ts`）已预留可选任务方法，实现即点亮同一套面板；
-- 计划 §3 Step 5 已写明边界：**Server 只做适配，不复制状态机**，任务状态以共享 `TaskStore` 为准。
-
-**触发条件（满足任一再立项）：**
-
-- 需要浏览器/多客户端共享同一份任务状态；
-- 需要 Server 重启后继续跑长任务；
-- 需要把审批暴露给非桌面客户端。
-
-**启动时的大致工作量**：`server/src/manager.ts` 接入 `TaskOrchestrator` + 一组 `GET/POST /tasks*`
-路由 + SSE 任务事件流（复用现有 SSE 帧格式）+ Web 端 `WebClient` 实现任务接口，约 1~2 个正常迭代。
+**验收**：`pnpm --filter @plain-agent/server test:smoke` 覆盖任务列表、详情、404、审批校验、
+任务通知 SSE 与终态任务不可恢复，全部通过。
 
 ### 17.2 其他延期项
 
@@ -1000,5 +985,5 @@ pnpm -r typecheck                    passed
 
 ### 17.3 代码里的标记
 
-`server/src/manager.ts` 顶部注释已标注「长任务 API 未实现」并指向本节，
-避免后来者误以为 Server 已经支持持久任务。
+`server/src/manager.ts` 顶部注释记录了适配边界：任务状态以共享 `TaskStore` 为准，
+Server 只做 `RuntimeHost` + `TaskOrchestrator` 的封装，不复制状态机。

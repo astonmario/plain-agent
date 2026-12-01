@@ -1,24 +1,31 @@
 /**
- * AgentManager —— HTTP 适配器对 RuntimeHost 的薄封装
+ * AgentManager —— HTTP 适配器对 RuntimeHost + TaskOrchestrator 的薄封装
  *
  * 会话/事件/排队/历史等共享逻辑都在 domain 的 RuntimeHost 里；
- * 这里只保留 SSE 语义需要的类型（StreamFrame / TERMINAL_EVENTS）。
+ * 长任务的权威状态在共享 TaskStore 里，本类只做适配：
+ * - `/run`、`/queue` 经 TaskOrchestrator 执行，任务落库、崩溃后可按租约恢复；
+ * - 任务列表/详情/审批/取消/恢复直接读 TaskStore，不复制状态机；
+ * - 任务通知帧（进程内 seq）供 SSE 推送，重启后客户端重新拉一次列表即可。
  *
  * 运行语义（实现位于 RuntimeHost）：
  * - agent 不随任务结束销毁，常驻管理；
  * - 每个会话一份累积事件历史，seq 即数组下标，断线重连按 since 重放；
  * - 事件先入历史再广播给订阅者，重放与订阅之间无 await 不漏帧；
  * - 运行中再收到任务进队列，前一个任务结束自动执行下一个。
- *
- * ⚠️ 长任务（P3）状态机**没有**接入这里：
- * - Server 目前只有会话级内存队列，进程重启不恢复任务；
- * - 没有 tasks/* HTTP 端点，也没有任务 SSE 事件流；
- * - 共享的 TaskStore / TaskOrchestrator 在 domain 层已就绪，Server 只缺适配层。
- * 详见 docs/long-task-persistence-next-plan.md §17（未做，明确延期）。
  */
 
-import type { AgentEvent, SessionStorage } from '@plain-agent/domain';
-import { RuntimeHost, submitInteractionAnswer } from '@plain-agent/domain';
+import type {
+  AgentEvent,
+  PlainAgent,
+  SessionStorage,
+  TaskApprovalRecord,
+  TaskEventRecord,
+  TaskProcessRecord,
+  TaskRecord,
+  TaskStore,
+  TaskVerificationRecord,
+} from '@plain-agent/domain';
+import { RuntimeHost, TaskOrchestrator, submitInteractionAnswer } from '@plain-agent/domain';
 import type { AgentRuntime } from '@plain-agent/domain';
 
 /** SSE 帧：seq 为会话累积事件历史下标，客户端用 since=seq 断线续传 */
@@ -30,19 +37,95 @@ export interface StreamFrame {
 /** 运行终态：流收到这些事件后关闭 */
 export const TERMINAL_EVENTS = new Set(['done', 'task-end', 'error', 'stopped']);
 
+/** 任务通知帧：seq 为进程内单调序号；重启后历史清空，客户端重新拉列表 */
+export interface TaskFrame {
+  seq: number;
+  taskId?: string;
+  /** 编排器事件名：task-created / task-event / task-completed ... */
+  kind: string;
+  /** 仅 agent-event 携带，便于前端增量渲染 */
+  event?: AgentEvent;
+  data?: unknown;
+  at: number;
+}
+
+/** 任务详情聚合（与桌面端 TaskDetail 同构） */
+export interface ServerTaskDetail {
+  task: TaskRecord;
+  events: TaskEventRecord[];
+  processes: TaskProcessRecord[];
+  verifications: TaskVerificationRecord[];
+  approvals: TaskApprovalRecord[];
+}
+
+export interface TaskActionResult {
+  ok: boolean;
+  message?: string;
+  taskId?: string;
+}
+
+/** 转发为任务通知帧的编排器事件 */
+const TASK_NOTIFY_EVENTS = [
+  'task-created',
+  'task-event',
+  'agent-event',
+  'task-waiting-user',
+  'task-waiting',
+  'task-completed',
+  'task-failed',
+  'lease-renewed',
+] as const;
+
+/** 进程内保留的通知帧上限；超出后丢弃最旧的（seq 继续递增，不影响 since 过滤） */
+const TASK_FRAME_LIMIT = 500;
+
 export interface ManagerDeps {
   storage: SessionStorage;
   createAgent: (sessionId: string) => AgentRuntime;
+  taskStore: TaskStore;
+  /** 验证命令的工作目录；Server 未启用验证策略，仅作为编排器配置 */
+  workspaceRoot?: string | (() => string);
 }
 
 export class AgentManager {
   private readonly host: RuntimeHost;
+  private readonly taskStore: TaskStore;
+  private readonly orchestrator: TaskOrchestrator;
+
+  private readonly taskFrames: TaskFrame[] = [];
+  private readonly taskSubscribers = new Set<(frame: TaskFrame) => void>();
+  private taskSeq = 0;
 
   constructor(private readonly deps: ManagerDeps) {
+    this.taskStore = deps.taskStore;
+
+    this.orchestrator = new TaskOrchestrator({
+      taskStore: deps.taskStore,
+      sessionStorage: deps.storage,
+      workerId: `server-${process.pid}`,
+      workspaceRoot: deps.workspaceRoot,
+      // 编排器需要 PlainAgent 的 runTurn/resume；会话由 RuntimeHost 统一持有
+      createAgent: (sessionId) => this.host.getOrCreateAgent(sessionId) as unknown as PlainAgent,
+      prepareAgent: (agent) => agent.loadHistory().then(() => undefined),
+    });
+
     this.host = new RuntimeHost({
       storage: deps.storage,
       createAgent: deps.createAgent,
+      runTask: (sessionId, task, taskId, agent) =>
+        this.orchestrator.run(sessionId, task, taskId, agent as unknown as PlainAgent),
+      cancelTask: async (sessionId, taskId) => {
+        if (taskId) {
+          await this.orchestrator.cancel(taskId);
+        } else {
+          await this.orchestrator.cancelSession(sessionId);
+        }
+      },
     });
+
+    for (const kind of TASK_NOTIFY_EVENTS) {
+      this.orchestrator.on(kind, (payload: unknown) => this.pushTaskFrame(kind, payload));
+    }
   }
 
   has(sessionId: string): boolean {
@@ -138,5 +221,143 @@ export class AgentManager {
 
   destroy(sessionId: string): boolean {
     return this.host.releaseSession(sessionId);
+  }
+
+  // ============ 长任务（P3-E）============
+
+  /** 进程启动时接管可恢复任务（租约过期的 running / 排队 / verifying）。 */
+  async recoverTasks(): Promise<void> {
+    await this.orchestrator.recover();
+  }
+
+  shutdown(): void {
+    this.orchestrator.shutdown();
+  }
+
+  /** 最近的任务，按更新时间倒序。 */
+  async listTasks(limit = 50): Promise<TaskRecord[]> {
+    const tasks = await this.taskStore.listTasks();
+    return tasks
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, Math.max(1, Math.min(limit, 200)));
+  }
+
+  /** 任务详情：任务 + 事件 + 进程 + 验证 + 审批。 */
+  async getTaskDetail(taskId: string): Promise<ServerTaskDetail | null> {
+    const task = await this.taskStore.getTask(taskId);
+    if (!task) return null;
+    const [events, processes, verifications, approvals] = await Promise.all([
+      this.taskStore.listEvents(taskId),
+      this.taskStore.listProcesses(taskId),
+      this.taskStore.listVerifications(taskId),
+      this.taskStore.listApprovals(taskId),
+    ]);
+    return { task, events, processes, verifications, approvals };
+  }
+
+  listPendingApprovals(): Promise<TaskApprovalRecord[]> {
+    return this.taskStore.listPendingApprovals();
+  }
+
+  /**
+   * 审批决策：落库 -> 登记唤醒 -> 异步唤醒任务。
+   * 唤醒会继续跑模型，所以不阻塞 HTTP 返回。
+   */
+  async decideApproval(
+    approvalId: string,
+    status: 'allowed' | 'denied',
+    answer?: string[],
+  ): Promise<TaskActionResult> {
+    const approval = await this.taskStore.getApproval(approvalId);
+    if (!approval) return { ok: false, message: '审批不存在' };
+
+    const decided = await this.taskStore.decideApproval(approvalId, {
+      status,
+      decidedBy: 'server',
+      answer,
+    });
+    if (!decided) {
+      return { ok: false, message: '审批已决策或已过期', taskId: approval.taskId };
+    }
+
+    try {
+      await this.taskStore.createWakeup({
+        taskId: approval.taskId,
+        reason: status === 'allowed' ? 'approval_granted' : 'approval_rejected',
+        sourceId: approvalId,
+        attempt: approval.attempt,
+      });
+    } catch {
+      // 唤醒登记失败不影响决策本身
+    }
+
+    const target = await this.taskStore.getTask(approval.taskId);
+    void this.orchestrator.resume(approval.taskId).catch((error) => {
+      if (target) this.emitTaskError(target.sessionId, error);
+    });
+    return { ok: true, taskId: approval.taskId };
+  }
+
+  async cancelTask(taskId: string): Promise<boolean> {
+    return this.orchestrator.cancel(taskId);
+  }
+
+  /** 手动恢复：异步推进，不阻塞 HTTP 返回。 */
+  async resumeTask(taskId: string): Promise<TaskActionResult> {
+    const task = await this.taskStore.getTask(taskId);
+    if (!task) return { ok: false, message: '任务不存在' };
+    if (task.status === 'completed' || task.status === 'cancelled') {
+      return { ok: false, message: `任务已是终态（${task.status}）`, taskId };
+    }
+    void this.orchestrator.resume(taskId).catch((error) => {
+      this.emitTaskError(task.sessionId, error);
+    });
+    return { ok: true, taskId };
+  }
+
+  /** 任务通知帧：seq >= since 的历史帧（SSE 重挂用）。 */
+  taskFramesSince(since: number): TaskFrame[] {
+    return this.taskFrames.filter((frame) => frame.seq >= since);
+  }
+
+  subscribeTasks(fn: (frame: TaskFrame) => void): () => void {
+    this.taskSubscribers.add(fn);
+    return () => this.taskSubscribers.delete(fn);
+  }
+
+  /** 向会话广播一个事件（任务恢复失败等错误提示走这里）。 */
+  private emitTaskError(sessionId: string, error: unknown): void {
+    this.host.dispatch(sessionId, {
+      type: 'error',
+      error: {
+        name: 'TaskError',
+        message: error instanceof Error ? error.message : String(error),
+      },
+      timestamp: Date.now(),
+    });
+  }
+
+  private pushTaskFrame(kind: string, payload: unknown): void {
+    const record = payload as { taskId?: unknown; event?: AgentEvent } | null;
+    const frame: TaskFrame = {
+      seq: this.taskSeq++,
+      taskId: typeof record?.taskId === 'string' ? record.taskId : undefined,
+      kind,
+      event: record?.event,
+      data: payload,
+      at: Date.now(),
+    };
+
+    this.taskFrames.push(frame);
+    if (this.taskFrames.length > TASK_FRAME_LIMIT) {
+      this.taskFrames.splice(0, this.taskFrames.length - TASK_FRAME_LIMIT);
+    }
+    for (const fn of this.taskSubscribers) {
+      try {
+        fn(frame);
+      } catch (error) {
+        console.error('[AgentManager] task subscriber error:', error);
+      }
+    }
   }
 }

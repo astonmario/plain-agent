@@ -12,7 +12,12 @@ import {
   MemoryStorage,
   getBuiltinTools,
 } from '@plain-agent/domain';
-import type { SessionStorage, PermissionMode, AgentRuntime } from '@plain-agent/domain';
+import type {
+  SessionStorage,
+  PermissionMode,
+  AgentRuntime,
+  TaskStore,
+} from '@plain-agent/domain';
 import { readFileSync, existsSync, mkdirSync } from 'fs';
 import { resolve, join, dirname, isAbsolute } from 'path';
 import { homedir, networkInterfaces } from 'os';
@@ -67,16 +72,19 @@ if (!process.env.API_KEY) {
 }
 
 // 会话按项目隔离：每个 cwd 一个独立 DB（与 TUI 同一约定）
-let storage: SessionStorage;
+let storage: SQLiteStorage | MemoryStorage;
+let taskStore: TaskStore;
 let persisted = false;
 const projectKey = process.cwd().replace(/[/\\:]/g, '-');
 try {
   const dir = join(homedir(), '.plain-agent', 'projects');
   mkdirSync(dir, { recursive: true });
   storage = new SQLiteStorage(join(dir, `${projectKey}.db`));
+  taskStore = storage.getTaskStore();
   persisted = true;
 } catch {
   storage = new MemoryStorage();
+  taskStore = storage.getTaskStore();
 }
 
 /** 工作区根：默认 cwd，可用 WORKSPACE 指到子包（相对路径以 .env 目录为基准） */
@@ -113,6 +121,7 @@ function createAgent(sessionId: string): AgentRuntime {
       maxDepth: 2,
     },
     storage,
+    taskStore,
     sessionId,
     workspaceRoot: workspace,
     permissionMode: (process.env.PERMISSION_MODE as PermissionMode) || 'trust',
@@ -128,7 +137,7 @@ function createAgent(sessionId: string): AgentRuntime {
   });
 }
 
-const manager = new AgentManager({ storage, createAgent });
+const manager = new AgentManager({ storage, createAgent, taskStore, workspaceRoot: workspace });
 
 // ---- 监听地址与远程鉴权 ----
 
@@ -159,6 +168,11 @@ const app = buildApp({
 
 const portArg = process.argv.find((a) => a.startsWith('--port='));
 const port = portArg ? Number(portArg.split('=')[1]) : Number(process.env.PORT) || 3000;
+
+// 接管上次进程遗留的可恢复任务（租约过期 / 排队 / verifying）
+void manager.recoverTasks().catch((error) => {
+  console.error('Failed to recover persisted tasks:', error);
+});
 
 /** 列出可用的局域网地址，手机填其中一个 */
 function lanAddresses(): string[] {
@@ -196,6 +210,12 @@ console.log(`  POST /api/sessions/:id/stop               - 停止并清空队列
 console.log(`  POST /api/sessions/:id/interact           - 回答审批 / 提问`);
 console.log(`  POST /api/sessions/:id/compact            - 手动压缩历史`);
 console.log(`  GET  /api/running                         - 运行中会话`);
+console.log(`  GET  /api/tasks?limit=N                   - 长任务列表`);
+console.log(`  GET  /api/tasks/:taskId                   - 任务详情（事件/进程/验证/审批）`);
+console.log(`  GET  /api/tasks/approvals                 - 待决策审批`);
+console.log(`  POST /api/approvals/:id/decision          - 审批决策（allowed/denied + answer）`);
+console.log(`  POST /api/tasks/:taskId/cancel|resume     - 取消 / 恢复任务`);
+console.log(`  GET  /api/tasks/stream?since=N            - 任务通知流（SSE）`);
 if (isLoopback) {
   console.log(`\n提示：要让手机连上，用 REMOTE_TOKEN=<token> pnpm server --host=0.0.0.0`);
 }

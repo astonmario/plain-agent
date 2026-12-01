@@ -15,8 +15,11 @@ import type {
   RemoteSkillSummary,
   RemoteSkillDetail,
   SkillInstallResult,
+  TaskActionResult,
+  TaskDetail,
 } from './api-client';
 import type { AgentEvent, Session, ChatMessage } from '@plain-agent/domain/types';
+import type { TaskApprovalRecord, TaskRecord } from '@plain-agent/domain';
 
 /** 桌面端 IPC API（preload 暴露在 window.api 上；完整定义见 desktop/src/shared/desktop-api.ts） */
 interface DesktopAPI {
@@ -51,6 +54,12 @@ interface DesktopAPI {
   selectWorkspace(): Promise<Workspace | null>;
   clearWorkspace(): Promise<void>;
   pickFolder(): Promise<string | null>;
+  listTasks(limit?: number): Promise<TaskRecord[]>;
+  getTaskDetail(taskId: string): Promise<TaskDetail | null>;
+  listPendingApprovals(): Promise<TaskApprovalRecord[]>;
+  decideApproval(approvalId: string, status: 'allowed' | 'denied'): Promise<TaskActionResult>;
+  cancelTask(taskId: string): Promise<boolean>;
+  resumeTask(taskId: string): Promise<TaskActionResult>;
   onEvent(callback: (event: AgentEvent) => void): () => void;
 }
 
@@ -242,6 +251,35 @@ export class DesktopClient implements AgentClient {
 
   async pickFolder(): Promise<string | null> {
     return this.api.pickFolder();
+  }
+
+  // ---- 长任务面板 ----
+
+  async listTasks(limit?: number): Promise<TaskRecord[]> {
+    return this.api.listTasks(limit);
+  }
+
+  async getTaskDetail(taskId: string): Promise<TaskDetail | null> {
+    return this.api.getTaskDetail(taskId);
+  }
+
+  async listPendingApprovals(): Promise<TaskApprovalRecord[]> {
+    return this.api.listPendingApprovals();
+  }
+
+  async decideApproval(
+    approvalId: string,
+    status: 'allowed' | 'denied',
+  ): Promise<TaskActionResult> {
+    return this.api.decideApproval(approvalId, status);
+  }
+
+  async cancelTask(taskId: string): Promise<boolean> {
+    return this.api.cancelTask(taskId);
+  }
+
+  async resumeTask(taskId: string): Promise<TaskActionResult> {
+    return this.api.resumeTask(taskId);
   }
 
   // ---- 事件订阅 ----

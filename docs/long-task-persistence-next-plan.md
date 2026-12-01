@@ -690,8 +690,8 @@ pnpm --filter @plain-agent/domain test:subagent  passed（33）
 
 - P3-C：审批与 `ask_question` 的 `waiting_user` 持久化 → 权限路径已落地，见 §13；
 - P3-D：统一事件唤醒器 → 已落地，见 §14；
-- P3-E：Desktop 任务 UI、Server 任务 API。CLI 侧已落地
-  `task list/status/resume/cancel/approvals/approve/reject`，见 `docs/CLI-TASK-COMMANDS.md`；
+- P3-E：Server 任务 API 仍未做；Desktop 任务面板与审批 UI 已落地，见 §15；
+  CLI 侧已落地 `task list/status/resume/cancel/approvals/approve/reject`，见 `docs/CLI-TASK-COMMANDS.md`；
 - P3-F：Cron / Heartbeat。
 
 `TaskOrchestrator.observeWaitingProcesses()` 是公开方法，Server/Desktop 后续接任务 API 时可以直接复用，
@@ -819,3 +819,56 @@ domain test:approval / test:process / test:tasks  passed
 cli test:task                                    37/37
 domain test:loop / test:subagent                 passed
 ```
+
+---
+
+## 15. P3-E 实施状态（2026-12-01，Desktop 任务面板）
+
+任务状态和审批第一次有了图形入口。渲染层是共享的 `@plain-agent/web` 组件，
+桌面端通过 IPC 取数据；Web 端未实现这些接口时入口自动隐藏。
+
+### 15.1 已落地
+
+| 能力 | 位置 |
+|---|---|
+| 任务面板组件（列表 / 详情 / 审批 / 进程 / 验证 / 事件） | `web/src/Tasks.tsx` |
+| 客户端可选接口（`listTasks` / `getTaskDetail` / `listPendingApprovals` / `decideApproval` / `cancelTask` / `resumeTask`） | `web/src/api-client.ts`、`web/src/desktop-client.ts` |
+| 主进程服务：任务查询、审批决策 + 唤醒、取消、恢复 | `desktop/src/main/agent-service.ts` |
+| IPC：`tasks:list` / `tasks:getDetail` / `tasks:pendingApprovals` / `tasks:decideApproval` / `tasks:cancel` / `tasks:resume` | `desktop/src/main/index.ts`、`desktop/src/preload/index.ts` |
+| 共享类型 `TaskDetail` / `TaskActionResult` | `desktop/src/shared/desktop-api.ts` |
+| 标题栏入口（仅桌面端显示） | `web/src/App.tsx` |
+| 面板样式 | `web/src/extensions.css` |
+
+### 15.2 交互
+
+- 标题栏点「长任务」（列表图标）打开面板；左侧按更新时间倒序列出任务，带状态图标、
+  尝试次数和「待审批 N」徽标；右侧是选中任务的详情。
+- 审批卡片直接「批准 / 拒绝」：落库决策 → 登记 `approval_granted/rejected` 唤醒 →
+  后台异步 `resume()`，面板 2 秒后刷新到新状态。
+- 详情页可「恢复」（waiting_user / waiting_process / blocked / queued）和「取消任务」。
+- 数据每 2 秒轮询一次：状态由编排器推进，界面只做展示与决策。
+
+### 15.3 怎么触发审批
+
+1. 设置里把 `permissionMode` 换成 `ask`（默认 `standard`）；
+2. 让 Agent 调用危险工具（`bash` / `write_file` / `edit_file` / `job_kill` / `create_skill`）；
+3. 任务转 `waiting_user`，标题栏「长任务」里出现待审批，或在 CLI 用 `pnpm cli task approvals`。
+
+### 15.4 验收
+
+```text
+pnpm -r typecheck                 passed（domain / cli / server / web / desktop）
+pnpm --filter @plain-agent/desktop typecheck       passed
+pnpm --filter @plain-agent/desktop typecheck:web   passed
+pnpm build（electron-vite）       passed
+```
+
+构建提示：`electron-vite build` 在本机默认 `%TEMP%` 下会遇到 esbuild 清理临时文件
+`Access is denied`（与本次改动无关），把 `TEMP/TMP` 指到工作区目录即可正常打包。
+
+### 15.5 仍未实现
+
+- Server 任务 API（`server/src/manager.ts` 仍是会话级内存队列）；
+- `ask_question` 的提问类 `waiting_user`（面板已能展示 `kind='question'`，但没有生产者）；
+- 全局审批角标/系统通知（面板内轮询，不弹通知）；
+- 任务面板的 Desktop 自动化测试（当前只有 typecheck + 构建验证，逻辑层由 domain 测试覆盖）。

@@ -7,6 +7,29 @@
  */
 
 import type { AgentEvent, Session, ChatMessage, InteractionQuestion } from '@plain-agent/domain/types';
+import type {
+  TaskApprovalRecord,
+  TaskEventRecord,
+  TaskProcessRecord,
+  TaskRecord,
+  TaskVerificationRecord,
+} from '@plain-agent/domain';
+
+/** 任务详情聚合（任务面板） */
+export interface TaskDetail {
+  task: TaskRecord;
+  events: TaskEventRecord[];
+  processes: TaskProcessRecord[];
+  verifications: TaskVerificationRecord[];
+  approvals: TaskApprovalRecord[];
+}
+
+/** 任务操作结果 */
+export interface TaskActionResult {
+  ok: boolean;
+  message?: string;
+  taskId?: string;
+}
 
 /** 应用设置 */
 export interface AppSettings {
@@ -150,6 +173,14 @@ export interface AgentClient {
   getMcpToolCount?(): Promise<number>; // 桌面端特有
   getMcpTools?(): Promise<Array<{ name: string; description: string }>>; // 桌面端特有
   reloadMcp?(): Promise<void>; // 桌面端特有
+
+  // ---- 长任务面板（桌面端特有；未实现时界面不显示入口） ----
+  listTasks?(limit?: number): Promise<TaskRecord[]>;
+  getTaskDetail?(taskId: string): Promise<TaskDetail | null>;
+  listPendingApprovals?(): Promise<TaskApprovalRecord[]>;
+  decideApproval?(approvalId: string, status: 'allowed' | 'denied'): Promise<TaskActionResult>;
+  cancelTask?(taskId: string): Promise<boolean>;
+  resumeTask?(taskId: string): Promise<TaskActionResult>;
 
   // ---- 事件订阅（桌面端特有，Web 端通过 EventSource） ----
   onEvent?(callback: (event: AgentEvent) => void): () => void;

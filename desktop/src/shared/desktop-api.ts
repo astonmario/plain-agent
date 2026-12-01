@@ -4,7 +4,29 @@
  */
 
 import type { AgentEvent, ChatMessage, Session } from '@plain-agent/domain/types';
-import type { McpServerConfig } from '@plain-agent/domain';
+import type {
+  McpServerConfig,
+  TaskApprovalRecord,
+  TaskEventRecord,
+  TaskProcessRecord,
+  TaskRecord,
+  TaskVerificationRecord,
+} from '@plain-agent/domain';
+
+/** 任务详情聚合（任务面板用） */
+export interface TaskDetail {
+  task: TaskRecord;
+  events: TaskEventRecord[];
+  processes: TaskProcessRecord[];
+  verifications: TaskVerificationRecord[];
+  approvals: TaskApprovalRecord[];
+}
+
+export interface TaskActionResult {
+  ok: boolean;
+  message?: string;
+  taskId?: string;
+}
 
 export interface HistoryUsageInfo {
   tokens: number;
@@ -92,6 +114,14 @@ export interface DesktopAPI {
   getRunningTasks(): Promise<string[]>;
   /** 回答 ask_question 工具的提问（唤醒挂起的 agent loop） */
   answerInteraction(id: string, answers: string[]): Promise<void>;
+
+  // 长任务（P3-E）：任务面板与审批
+  listTasks(limit?: number): Promise<TaskRecord[]>;
+  getTaskDetail(taskId: string): Promise<TaskDetail | null>;
+  listPendingApprovals(): Promise<TaskApprovalRecord[]>;
+  decideApproval(approvalId: string, status: 'allowed' | 'denied'): Promise<TaskActionResult>;
+  cancelTask(taskId: string): Promise<boolean>;
+  resumeTask(taskId: string): Promise<TaskActionResult>;
 
   // 会话
   getSessionId(): Promise<string>;

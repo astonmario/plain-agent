@@ -13,6 +13,13 @@ const api: DesktopAPI = {
   getRunningTasks: () => ipcRenderer.invoke('agent:getRunningTasks'),
   answerInteraction: (id, answers) => ipcRenderer.invoke('agent:answerInteraction', id, answers),
 
+  listTasks: (limit) => ipcRenderer.invoke('tasks:list', limit),
+  getTaskDetail: (taskId) => ipcRenderer.invoke('tasks:getDetail', taskId),
+  listPendingApprovals: () => ipcRenderer.invoke('tasks:pendingApprovals'),
+  decideApproval: (approvalId, status) => ipcRenderer.invoke('tasks:decideApproval', approvalId, status),
+  cancelTask: (taskId) => ipcRenderer.invoke('tasks:cancel', taskId),
+  resumeTask: (taskId) => ipcRenderer.invoke('tasks:resume', taskId),
+
   getSessionId: () => ipcRenderer.invoke('agent:getSessionId'),
   listSessions: () => ipcRenderer.invoke('agent:listSessions'),
   createSession: (title) => ipcRenderer.invoke('agent:createSession', title),

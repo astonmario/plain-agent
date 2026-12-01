@@ -167,6 +167,9 @@ export const bashTool: Tool = {
         });
         const raw = `${result.stdout}${result.stderr}`.trim();
         const cap = capBashOutput(raw);
+        if (result.violation) {
+          return `[资源超限] ${result.violation}\n${cap.text}`;
+        }
         if (result.timedOut) {
           return `[Timed out after ${resolveTimeoutMs(args.timeout_ms)}ms]\n${cap.text}`;
         }

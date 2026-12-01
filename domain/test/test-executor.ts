@@ -10,7 +10,9 @@ import {
   LocalProcessExecutor,
   SandboxViolationError,
   buildSandboxEnv,
+  isNetworkAllowed,
   sandboxPolicyFor,
+  summarizeTree,
 } from '../src/executor';
 import { bashTool } from '../src/tools/bash';
 import { httpGetTool } from '../src/tools/network';
@@ -100,6 +102,53 @@ function ctxOf(policy: ReturnType<typeof sandboxPolicyFor>): ToolContext {
   const denyCtx = ctxOf({ ...standard, network: 'deny' });
   const httpResult = await httpGetTool.handler({ url: 'https://example.com' }, denyCtx);
   check('deny 时 http_get 直接拒绝', String(httpResult).includes('沙箱拒绝'), String(httpResult));
+
+  // ---- 网络 allowlist ----
+  console.log('\n[网络 allowlist]');
+  const allowPolicy = { ...standard, network: 'allowlist' as const, networkAllowlist: ['example.com'] };
+  check('放行白名单主机', isNetworkAllowed(allowPolicy, 'https://example.com/a'));
+  check('放行子域名', isNetworkAllowed(allowPolicy, 'https://api.example.com/x'));
+  check('拒绝其他主机', !isNetworkAllowed(allowPolicy, 'https://evil.com'));
+  check('拒绝相似域名', !isNetworkAllowed(allowPolicy, 'https://notexample.com'));
+
+  const httpBlocked = await httpGetTool.handler({ url: 'https://evil.com' }, ctxOf(allowPolicy));
+  check('allowlist 下 http_get 拒绝非白名单', String(httpBlocked).includes('沙箱拒绝'), String(httpBlocked));
+
+  process.env.PLAIN_AGENT_NETWORK_ALLOWLIST = 'example.com';
+  const envAllow = sandboxPolicyFor('standard', workspace);
+  check(
+    'ALLOWLIST 环境变量生效',
+    envAllow.network === 'allowlist' && envAllow.networkAllowlist?.[0] === 'example.com',
+  );
+  delete process.env.PLAIN_AGENT_NETWORK_ALLOWLIST;
+
+  // ---- 资源限制 ----
+  console.log('\n[资源限制]');
+  let sampled = 0;
+  const limited = new LocalProcessExecutor(
+    { ...standard, limits: { cpuMs: 600_000, memoryMb: 64 } },
+    () => ({ sample: async () => { sampled++; return { memoryMb: 512, processes: 3 }; } }),
+  );
+  const overrun = await limited.run({ command: 'node -e "setTimeout(()=>{},5000)"', timeoutMs: 8000 });
+  check('内存超限终止进程', Boolean(overrun.violation?.includes('内存超限')), String(overrun.violation));
+  check('超限前确实采样过', sampled > 0);
+
+  let sampledUnlimited = 0;
+  const unlimited = new LocalProcessExecutor(standard, () => ({
+    sample: async () => { sampledUnlimited++; return { memoryMb: 9999, processes: 99 }; },
+  }));
+  const fine = await unlimited.run({ command: 'echo ok' });
+  check('未声明上限时不采样', sampledUnlimited === 0 && fine.violation === undefined);
+
+  const tree = summarizeTree(
+    [
+      { pid: 1, ppid: 0, memoryKb: 1024 },
+      { pid: 2, ppid: 1, memoryKb: 2048 },
+      { pid: 3, ppid: 99, memoryKb: 4096 },
+    ],
+    1,
+  );
+  check('进程树汇总只算子树', tree?.processes === 2 && tree?.memoryMb === 3, JSON.stringify(tree));
 
   // ---- bash 工具走执行器 ----
   console.log('\n[bash 工具]');

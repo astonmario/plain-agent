@@ -12,15 +12,24 @@
 
 import { spawn } from 'node:child_process';
 import { isAbsolute, relative, resolve } from 'node:path';
-import type { ExecRequest, ExecResult, Executor, SandboxPolicy } from './types';
+import type {
+  ExecRequest,
+  ExecResult,
+  Executor,
+  ResourceMonitorFactory,
+  SandboxPolicy,
+} from './types';
 import { SandboxViolationError } from './types';
 import { buildSandboxEnv } from './policy';
+import { OSResourceMonitor } from './monitor';
 import { killTree, detachedIfPosix } from '../tools/process-kill';
 import { createStreamDecoder } from '../tools/text-decode';
 import { resolveShell } from '../tools/shell';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
+/** 资源采样间隔：太密会拖慢命令，太疏会漏掉瞬时峰值 */
+const SAMPLE_INTERVAL_MS = 1_000;
 
 /** cwd 是否在允许的根内（大小写不敏感，避免 Windows 盘符差异） */
 function withinRoots(target: string, roots: string[]): boolean {
@@ -35,7 +44,11 @@ function withinRoots(target: string, roots: string[]): boolean {
 export class LocalProcessExecutor implements Executor {
   readonly kind = 'local-process';
 
-  constructor(readonly policy: SandboxPolicy) {}
+  constructor(
+    readonly policy: SandboxPolicy,
+    /** 资源采样器注入点：默认用操作系统查询，测试可替换成确定性替身 */
+    private readonly monitorFactory: ResourceMonitorFactory = (pid) => new OSResourceMonitor(pid),
+  ) {}
 
   /** 解析并校验 cwd；越界抛 SandboxViolationError */
   resolveCwd(requested?: string): string {
@@ -61,12 +74,16 @@ export class LocalProcessExecutor implements Executor {
       let settled = false;
       // Windows 上被 kill 的进程 close 事件 signal 为 null，用标志位记录超时
       let timedOut = false;
+      let violation: string | undefined;
       let timer: NodeJS.Timeout | undefined;
+      let sampleTimer: NodeJS.Timeout | undefined;
+      let sampling = false;
 
       const finish = (result: ExecResult) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        if (sampleTimer) clearInterval(sampleTimer);
         resolvePromise(result);
       };
 
@@ -96,6 +113,29 @@ export class LocalProcessExecutor implements Executor {
         killTree(child);
       }, timeoutMs);
 
+      // 资源软限制：仅在策略声明了内存/进程上限时才采样，默认零开销
+      const limits = this.policy.limits;
+      if (child.pid && (limits?.memoryMb || limits?.processes)) {
+        const monitor = this.monitorFactory(child.pid);
+        sampleTimer = setInterval(() => {
+          if (settled || sampling) return;
+          sampling = true;
+          void monitor.sample()
+            .then((sample) => {
+              if (!sample || settled) return;
+              if (limits.memoryMb && sample.memoryMb > limits.memoryMb) {
+                violation = `内存超限：${sample.memoryMb}MB > ${limits.memoryMb}MB`;
+              } else if (limits.processes && sample.processes > limits.processes) {
+                violation = `进程数超限：${sample.processes} > ${limits.processes}`;
+              }
+              if (violation) killTree(child);
+            })
+            .catch(() => { /* 采样失败不判定超限 */ })
+            .finally(() => { sampling = false; });
+        }, SAMPLE_INTERVAL_MS);
+        (sampleTimer as { unref?: () => void }).unref?.();
+      }
+
       const decOut = createStreamDecoder();
       const decErr = createStreamDecoder();
       child.stdout?.on('data', (chunk: Buffer) => { stdout += decOut.decode(chunk); });
@@ -120,6 +160,7 @@ export class LocalProcessExecutor implements Executor {
           signal,
           timedOut: timedOut || signal === 'SIGTERM',
           durationMs: Date.now() - startedAt,
+          violation,
         });
       });
     });

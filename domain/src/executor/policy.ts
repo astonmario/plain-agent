@@ -13,9 +13,27 @@ import type { SandboxPolicy } from './types';
 
 export type SandboxPermissionMode = 'standard' | 'trust' | 'ask';
 
-function resolveNetwork(): SandboxPolicy['network'] {
+function resolveNetwork(): { network: SandboxPolicy['network']; allowlist: string[] } {
   const raw = process.env.PLAIN_AGENT_NETWORK?.trim().toLowerCase();
-  return raw === 'deny' ? 'deny' : 'allow';
+  if (raw === 'deny') return { network: 'deny', allowlist: [] };
+  const allowlist = (process.env.PLAIN_AGENT_NETWORK_ALLOWLIST ?? '')
+    .split(',')
+    .map((host) => host.trim())
+    .filter(Boolean);
+  if (raw === 'allowlist' || allowlist.length > 0) {
+    return { network: 'allowlist', allowlist };
+  }
+  return { network: 'allow', allowlist: [] };
+}
+
+/** 资源上限：可从环境变量收紧，未设置则不限制 */
+function resolveLimits(): NonNullable<SandboxPolicy['limits']> | undefined {
+  const memoryMb = Number(process.env.PLAIN_AGENT_MAX_MEMORY_MB);
+  const processes = Number(process.env.PLAIN_AGENT_MAX_PROCESSES);
+  const limits: NonNullable<SandboxPolicy['limits']> = { cpuMs: 600_000 };
+  if (Number.isFinite(memoryMb) && memoryMb > 0) limits.memoryMb = memoryMb;
+  if (Number.isFinite(processes) && processes > 0) limits.processes = processes;
+  return limits;
 }
 
 export function sandboxPolicyFor(
@@ -23,7 +41,7 @@ export function sandboxPolicyFor(
   workspaceRoot: string,
 ): SandboxPolicy {
   const root = resolve(workspaceRoot);
-  const network = resolveNetwork();
+  const { network, allowlist } = resolveNetwork();
   const readRoots = [root, homedir()];
 
   if (mode === 'trust') {
@@ -32,6 +50,7 @@ export function sandboxPolicyFor(
       readRoots,
       writeRoots: [root],
       network,
+      networkAllowlist: allowlist,
       env: 'inherit',
     };
   }
@@ -41,8 +60,9 @@ export function sandboxPolicyFor(
     readRoots,
     writeRoots: [root],
     network,
+    networkAllowlist: allowlist,
     env: 'minimal',
-    limits: { cpuMs: 600_000 },
+    limits: resolveLimits(),
   };
 }
 

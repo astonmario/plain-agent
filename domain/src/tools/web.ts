@@ -10,6 +10,7 @@
  */
 
 import type { Tool, ToolContext } from '../types';
+import { networkDenialMessage } from '../executor/network';
 
 const TEXT_LIMIT = 50_000;
 const TIMEOUT_MS = 15_000;
@@ -83,9 +84,8 @@ export const webFetchTool: Tool = {
   handler: async (args: { url?: string; maxChars?: number }, ctx?: ToolContext): Promise<string> => {
     const url = typeof args?.url === 'string' ? args.url.trim() : '';
     if (!url) return '[Error] url 不能为空';
-    if (ctx?.sandbox?.network === 'deny') {
-      return `[沙箱拒绝] 网络策略为 deny，未抓取：${url}`;
-    }
+    const denied = networkDenialMessage(ctx?.sandbox, url);
+    if (denied) return denied;
     let u: URL;
     try {
       u = new URL(url);
@@ -209,11 +209,15 @@ export const webSearchTool: Tool = {
   handler: async (args: { query?: string; maxResults?: number }, ctx?: ToolContext): Promise<string> => {
     const query = typeof args?.query === 'string' ? args.query.trim() : '';
     if (!query) return '[Error] query 不能为空';
-    if (ctx?.sandbox?.network === 'deny') {
-      return `[沙箱拒绝] 网络策略为 deny，未搜索：${query}`;
-    }
     const max = Math.min(Math.max(typeof args?.maxResults === 'number' ? args.maxResults : 8, 1), 20);
     const provider = (process.env.WEB_SEARCH_PROVIDER || 'ddg').toLowerCase();
+    // 搜索也要过网络策略：按 provider 的实际请求主机判定
+    const providerHost =
+      provider === 'tavily' ? 'https://api.tavily.com'
+        : provider === 'bing' ? 'https://api.bing.microsoft.com'
+          : 'https://html.duckduckgo.com';
+    const denied = networkDenialMessage(ctx?.sandbox, providerHost);
+    if (denied) return denied.replace(/未发起请求：.*$/, `未执行搜索（${provider}）`);
     try {
       const items =
         provider === 'tavily'

@@ -22,8 +22,10 @@ export interface SandboxPolicy {
   readRoots: string[];
   /** 允许写入的根目录（同时作为命令 cwd 的允许范围） */
   writeRoots: string[];
-  /** 网络策略：deny = 网络类工具直接拒绝 */
+  /** 网络策略：deny = 全部拒绝；allowlist = 仅 networkAllowlist 内的主机 */
   network: 'deny' | 'allowlist' | 'allow';
+  /** allowlist 模式下的主机白名单；条目 example.com 同时匹配其子域名 */
+  networkAllowlist?: string[];
   /** 环境变量：minimal 只保留运行必需项 */
   env: 'minimal' | 'inherit';
   limits?: SandboxLimits;
@@ -47,7 +49,23 @@ export interface ExecResult {
   signal: string | null;
   timedOut: boolean;
   durationMs: number;
+  /** 资源限制被突破时的原因（进程已被终止） */
+  violation?: string;
 }
+
+/** 一次资源采样：进程树的内存与进程数 */
+export interface ResourceSample {
+  memoryMb: number;
+  processes: number;
+}
+
+export interface ResourceMonitor {
+  /** 采样一次；无法采样时返回 null（不据此判定超限） */
+  sample(): Promise<ResourceSample | null>;
+}
+
+/** 按根进程 PID 创建采样器 */
+export type ResourceMonitorFactory = (rootPid: number) => ResourceMonitor;
 
 export interface Executor {
   readonly kind: string;

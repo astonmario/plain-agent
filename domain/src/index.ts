@@ -114,14 +114,22 @@ export { PathGuard, PathViolationError } from './tools/path-guard';
 export type { PathPolicy } from './tools/path-guard';
 export {
   LocalProcessExecutor,
+  OSResourceMonitor,
   SandboxViolationError,
   buildSandboxEnv,
+  hostOf,
+  isNetworkAllowed,
+  networkDenialMessage,
   sandboxPolicyFor,
+  summarizeTree,
 } from './executor';
 export type {
   ExecRequest,
   ExecResult,
   Executor,
+  ResourceMonitor,
+  ResourceMonitorFactory,
+  ResourceSample,
   SandboxLimits,
   SandboxPermissionMode,
   SandboxPolicy,

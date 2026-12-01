@@ -52,12 +52,13 @@ async function exerciseQueue(name: string, store: TaskStore): Promise<void> {
   const sessionId = `${name}-queue-session`;
   const queue = new TaskStoreQueue(store);
 
-  // 1. claim 建立租约，attempt 从 0 递增到 1。
+  // 1. claim 建立租约，attempt 从 0 递增到 1，leaseId 同步递增。
   const first = makeTask(sessionId);
   await store.createTask(first);
   const lease = await queue.claim('worker-a', { taskId: first.id });
   assert(lease, `${name}: claim returns a lease`);
   assert(lease.attempt === 1, `${name}: first claim increments attempt to 1`);
+  assert(lease.leaseId === 1, `${name}: first claim increments leaseId to 1`);
   assert(lease.leaseUntil > Date.now(), `${name}: lease expires in the future`);
   const running = await store.getTask(first.id);
   assert(running?.status === 'running', `${name}: claimed task becomes running`);
@@ -99,6 +100,10 @@ async function exerciseQueue(name: string, store: TaskStore): Promise<void> {
     !(await queue.renew({ ...lease, attempt: lease.attempt + 1 })),
     `${name}: stale attempt cannot renew`,
   );
+  assert(
+    !(await queue.renew({ ...lease, leaseId: lease.leaseId + 1 })),
+    `${name}: stale leaseId cannot renew`,
+  );
 
   // 5. ack 结束后 attempt 失效，重复 ack 被拒绝。
   assert(await queue.ack(lease, { summary: 'done' }), `${name}: owner acks the lease`);
@@ -116,6 +121,7 @@ async function exerciseQueue(name: string, store: TaskStore): Promise<void> {
   const takeover = await queue.claim('worker-takeover', { taskId: crashed.id });
   assert(takeover, `${name}: expired lease is taken over`);
   assert(takeover.attempt === 2, `${name}: takeover increments attempt`);
+  assert(takeover.leaseId > staleLease.leaseId, `${name}: takeover increments leaseId`);
   assert(
     !(await queue.ack(staleLease)),
     `${name}: stale worker cannot ack after takeover`,
@@ -177,6 +183,10 @@ async function exerciseQueue(name: string, store: TaskStore): Promise<void> {
   assert(
     releasedTask?.status === 'queued',
     `${name}: released task is queued again`,
+  );
+  assert(
+    !(await queue.release({ ...releasedLease, leaseId: releasedLease.leaseId + 1 })),
+    `${name}: stale leaseId cannot release a re-claimed lease`,
   );
   assert(
     releasedTask?.error === undefined,

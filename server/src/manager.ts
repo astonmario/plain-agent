@@ -127,7 +127,7 @@ export class AgentManager {
         registry: this.workerRegistry,
         execute: async lease => {
           // 执行仍由编排器负责：这里只交付已领取的租约，避免重复 claim 消耗 attempt。
-          await this.orchestrator.runLeased(lease.taskId, lease.attempt);
+          await this.orchestrator.runLeased(lease.taskId, lease.attempt, lease.leaseId);
         },
         onError: (error) => {
           console.error('Worker pool tick failed:', error);

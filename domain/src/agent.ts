@@ -970,7 +970,7 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
           },
         },
         latest?.leaseOwner && latest.attempt !== undefined
-          ? { workerId: latest.leaseOwner, attempt: latest.attempt }
+          ? { workerId: latest.leaseOwner, attempt: latest.attempt, leaseId: latest.leaseId }
           : undefined,
       );
       if (!committed) {

@@ -24,8 +24,8 @@ export interface VerificationFlowDeps {
   logRoot: string;
   /** 只通知事件订阅者；持久化由 TaskStore 负责 */
   notify?: (type: string, data: unknown) => void;
-  /** 每个检查开始前调用，续租并检测租约是否仍在自己手上 */
-  keepAlive: () => Promise<boolean>;
+  /** 每个检查开始前调用，续租并检测租约是否仍在自己手上（带上当前 leaseId） */
+  keepAlive: (leaseId?: number) => Promise<boolean>;
   signal: AbortSignal;
   changedFilesCollector?: (cwd: string) => Promise<{ changedFiles: string[]; diffHash?: string }>;
 }
@@ -68,6 +68,7 @@ export async function runVerificationFlow(
     deps.workerId,
     input.attempt,
     toCheckSeeds(policy.checks),
+    input.task.leaseId,
   );
   if (!verification) return { status: 'not-owner' };
 
@@ -78,10 +79,10 @@ export async function runVerificationFlow(
   });
 
   const evidence = await collectEvidence(deps, policy);
-  const run = await executeChecks(deps, verification, policy);
+  const run = await executeChecks(deps, verification, policy, input.task.leaseId);
   if (run === 'not-owner') return { status: 'not-owner' };
 
-  return conclude(deps, verification, run, evidence, input.output, policy);
+  return conclude(deps, verification, run, evidence, input.output, policy, input.task.leaseId);
 }
 
 export async function resumeVerificationFlow(
@@ -106,13 +107,21 @@ export async function resumeVerificationFlow(
   });
 
   const evidence = await collectEvidence(deps, policy);
-  const run = await executeChecks(deps, claimed.verification, policy);
+  const run = await executeChecks(deps, claimed.verification, policy, claimed.task.leaseId);
   if (run === 'not-owner') return { status: 'not-owner' };
 
   const output = typeof claimed.task.result === 'object' && claimed.task.result !== null
     ? String((claimed.task.result as Record<string, unknown>).output ?? '')
     : claimed.task.resultSummary ?? '';
-  return conclude(deps, claimed.verification, run, evidence, output, policy);
+  return conclude(
+    deps,
+    claimed.verification,
+    run,
+    evidence,
+    output,
+    policy,
+    claimed.task.leaseId,
+  );
 }
 
 async function collectEvidence(
@@ -140,6 +149,7 @@ async function executeChecks(
   deps: VerificationFlowDeps,
   verification: TaskVerificationRecord,
   policy: TaskVerificationPolicy,
+  leaseId?: number,
 ): Promise<CheckRunOutcome | 'not-owner'> {
   const checks = policy.checks ?? [];
   const deadline = Date.now() + (policy.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS);
@@ -168,12 +178,13 @@ async function executeChecks(
       break;
     }
     // 每个外部检查启动前再次确认租约，避免失去所有权后继续执行验证命令。
-    if (!(await deps.keepAlive())) return 'not-owner';
+    if (!(await deps.keepAlive(leaseId))) return 'not-owner';
 
     const started = await deps.store.startVerificationCheck(
       verification.id,
       index,
       deps.workerId,
+      leaseId,
     );
     if (!started) return 'not-owner';
 
@@ -196,6 +207,7 @@ async function executeChecks(
       index,
       deps.workerId,
       outcome,
+      leaseId,
     );
     if (!saved) return 'not-owner';
 
@@ -254,6 +266,7 @@ async function conclude(
   evidence: { changedFiles: string[]; diffHash?: string },
   output: string,
   policy: TaskVerificationPolicy,
+  leaseId?: number,
 ): Promise<VerificationFlowResult> {
   const error = run.passed ? undefined : run.error ?? 'verification-failed';
   const result = run.passed
@@ -266,7 +279,7 @@ async function conclude(
     diffHash: evidence.diffHash,
     result,
     error,
-  });
+  }, leaseId);
   if (!final) return { status: 'not-owner' };
 
   deps.notify?.(run.passed ? 'verification-completed' : 'verification-failed', {

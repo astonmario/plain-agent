@@ -94,6 +94,17 @@ async function exercise(name: string, store: TaskStore): Promise<void> {
   }, { workerId: 'worker-a', attempt: 1 })), `${name}: stale worker cannot commit`);
   assert((await store.getTask(task.id))?.checkpointId === checkpoint.id,
     `${name}: stale commit does not move checkpoint pointer`);
+
+  // leaseId 是独立的 fencing token：代次不符的写入必须被拒绝。
+  const guarded = makeCheckpoint({ ...task, attempt: 2 }, randomUUID());
+  assert(!(await store.commitCheckpoint(task.id, guarded, {
+    type: 'checkpoint-created',
+    data: {},
+  }, { workerId: 'worker-b', attempt: 2, leaseId: 5 })), `${name}: mismatched leaseId cannot commit`);
+  assert(await store.commitCheckpoint(task.id, guarded, {
+    type: 'checkpoint-created',
+    data: {},
+  }, { workerId: 'worker-b', attempt: 2, leaseId: 0 }), `${name}: matching leaseId commits`);
 }
 
 async function testMemory(): Promise<void> {

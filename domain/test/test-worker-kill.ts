@@ -152,7 +152,13 @@ async function main(): Promise<void> {
 
   // 已死 worker 的租约不能覆盖接管结果。
   assert(
-    !(await queue.ack({ taskId: task.id, workerId: 'child-worker', attempt: 1, leaseUntil: 0 })),
+    !(await queue.ack({
+      taskId: task.id,
+      workerId: 'child-worker',
+      attempt: 1,
+      leaseId: 0,
+      leaseUntil: 0,
+    })),
     'the crashed worker cannot ack after takeover',
   );
   assert(await queue.ack(takeover), 'the new owner acks the task');

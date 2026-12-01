@@ -3,15 +3,17 @@ import type { TaskStore } from './store';
 /**
  * 一次执行的所有权凭证。
  *
- * `attempt` 同时充当 fencing token：每次 claim 都会让 attempt 递增，
- * 后续 renew/ack/nack/checkpoint 必须带回同一个值，否则视为过期 worker 的写入而拒绝。
- * 这样即使旧的 worker 在租约过期后才苏醒，也无法覆盖新 worker 的状态。
+ * `leaseId` 是每次所有权转移都递增的 fencing token：验证接管、唤醒接管不改变
+ * attempt，但一定会换 leaseId。所有写入都带回它，旧 worker 在租约过期后苏醒
+ * 也无法覆盖新 worker 的状态。
  */
 export interface TaskLease {
   taskId: string;
   workerId: string;
-  /** 递增的执行轮次，等于 fencing token。 */
+  /** 递增的执行轮次；同一 attempt 内可能发生多次租约接管。 */
   attempt: number;
+  /** 租约代次，等于 fencing token；每次 claim / 接管独立递增。 */
+  leaseId: number;
   /** 租约到期时间（epoch ms）；到期后任务可被其他 worker 接管。 */
   leaseUntil: number;
 }
@@ -57,12 +59,13 @@ export class TaskStoreQueue implements WorkQueue {
       taskId: task.id,
       workerId,
       attempt: task.attempt,
+      leaseId: task.leaseId ?? 0,
       leaseUntil: task.leaseUntil ?? task.updatedAt,
     };
   }
 
   async renew(lease: TaskLease): Promise<boolean> {
-    return this.store.renewLease(lease.taskId, lease.workerId, lease.attempt);
+    return this.store.renewLease(lease.taskId, lease.workerId, lease.attempt, lease.leaseId);
   }
 
   async ack(lease: TaskLease, result?: unknown): Promise<boolean> {
@@ -72,26 +75,43 @@ export class TaskStoreQueue implements WorkQueue {
       lease.attempt,
       'completed',
       result,
+      lease.leaseId,
     );
   }
 
   async nack(lease: TaskLease, reason: string, opts: NackOptions = {}): Promise<boolean> {
     if (opts.retry === false) {
-      return this.store.finishAttempt(lease.taskId, lease.workerId, lease.attempt, 'failed', {
-        error: reason,
-      });
+      return this.store.finishAttempt(
+        lease.taskId,
+        lease.workerId,
+        lease.attempt,
+        'failed',
+        { error: reason },
+        lease.leaseId,
+      );
     }
-    if (await this.store.retryAttempt(lease.taskId, lease.workerId, lease.attempt, reason)) {
+    if (await this.store.retryAttempt(lease.taskId, lease.workerId, lease.attempt, reason, lease.leaseId)) {
       return true;
     }
     // 已到 maxAttempts：重排队会被拒绝，直接失败，避免任务停在 running 等租约扫描。
-    return this.store.finishAttempt(lease.taskId, lease.workerId, lease.attempt, 'failed', {
-      error: reason,
-    });
+    return this.store.finishAttempt(
+      lease.taskId,
+      lease.workerId,
+      lease.attempt,
+      'failed',
+      { error: reason },
+      lease.leaseId,
+    );
   }
 
   async release(lease: TaskLease): Promise<boolean> {
     // 归还语义：任务重新排队，但不写 error、不判定失败。
-    return this.store.releaseAttempt(lease.taskId, lease.workerId, lease.attempt, 'released');
+    return this.store.releaseAttempt(
+      lease.taskId,
+      lease.workerId,
+      lease.attempt,
+      'released',
+      lease.leaseId,
+    );
   }
 }

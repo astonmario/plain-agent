@@ -70,10 +70,15 @@ async function exerciseStore(
   const firstClaim = await store.claimTask(task.id, 'worker-a');
   assert(firstClaim?.status === 'running', `${name}: first claim enters running`);
   assert(firstClaim?.attempt === 1, `${name}: first claim increments attempt`);
+  assert(firstClaim?.leaseId === 1, `${name}: first claim increments leaseId`);
   assert(await store.renewLease(task.id, 'worker-a'),
     `${name}: lease owner can renew`);
+  assert(!(await store.renewLease(task.id, 'worker-a', 1, 9)),
+    `${name}: mismatched leaseId cannot renew`);
   assert(!(await store.finishAttempt(task.id, 'worker-b', 1, 'completed', { output: 'wrong' })),
     `${name}: a different worker cannot complete a claimed task`);
+  assert(!(await store.finishAttempt(task.id, 'worker-a', 1, 'completed', { output: 'wrong' }, 9)),
+    `${name}: mismatched leaseId cannot complete`);
   assert(await store.releaseLease(task.id, 'worker-a'),
     `${name}: lease owner can release`);
 
@@ -88,8 +93,18 @@ async function exerciseStore(
 
   const secondClaim = await store.claimTask(task.id, 'worker-b');
   assert(secondClaim?.attempt === 2, `${name}: recovered task can be claimed again`);
+  assert(secondClaim?.leaseId === (firstClaim?.leaseId ?? 0) + 1,
+    `${name}: re-claim bumps leaseId independently of attempt`);
   assert(!(await store.finishAttempt(task.id, 'worker-a', 1, 'completed', { output: 'stale' })),
     `${name}: stale attempt cannot overwrite a newer claim`);
+  assert(!(await store.finishAttempt(
+    task.id,
+    'worker-b',
+    2,
+    'completed',
+    { output: 'stale lease' },
+    secondClaim!.leaseId! - 1,
+  )), `${name}: stale leaseId cannot overwrite a newer claim`);
   assert(await store.finishAttempt(task.id, 'worker-b', 2, 'failed', { error: 'expected failure' }),
     `${name}: current owner can finish`);
   assert((await store.getTask(task.id))?.error === 'expected failure',

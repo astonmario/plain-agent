@@ -384,6 +384,86 @@ async function testStaleWorkerAndLease(): Promise<void> {
   h.orchestrator.shutdown();
 }
 
+async function testVerificationTakeoverLeaseId(): Promise<void> {
+  const h = makeHarness('memory');
+  await h.storage.createSession(h.sessionId, 'verify');
+  const task = await h.orchestrator.createTask(h.sessionId, 'guarded', {
+    verification: policy([okCheck()]),
+  });
+  const claimed = await h.store.claimTask(task.id, 'worker-a');
+  assert(claimed !== null, 'claimed for verification takeover');
+  const firstLeaseId = claimed!.leaseId ?? 0;
+  const verification = await h.store.beginVerification(
+    task.id,
+    'worker-a',
+    claimed!.attempt,
+    [{ index: 0, name: 'ok', kind: 'command', command: 'noop' }],
+    firstLeaseId,
+  );
+  assert(verification !== null, 'verification started with leaseId');
+
+  // 代次不符的写入在接管前就被拒绝，说明 leaseId 是独立于 attempt 的 fencing token。
+  assert(
+    !(await h.store.startVerificationCheck(verification!.id, 0, 'worker-a', firstLeaseId + 1)),
+    'mismatched leaseId cannot start a check',
+  );
+
+  // 让租约过期后由另一个 worker 接管验证：attempt 不变，leaseId 必须递增。
+  await h.store.updateTask(task.id, { leaseUntil: Date.now() - 1 });
+  const takeover = await h.store.claimVerification(task.id, 'worker-b');
+  assert(takeover !== null, 'verification lease is taken over');
+  assert(takeover!.task.attempt === claimed!.attempt, 'takeover keeps the attempt');
+  assert((takeover!.task.leaseId ?? 0) > firstLeaseId, 'takeover bumps the leaseId');
+
+  assert(
+    !(await h.store.startVerificationCheck(verification!.id, 0, 'worker-a', firstLeaseId)),
+    'previous owner cannot start a check after takeover',
+  );
+  assert(
+    await h.store.startVerificationCheck(verification!.id, 0, 'worker-b', takeover!.task.leaseId),
+    'new owner can start a check after takeover',
+  );
+  assert(
+    !(await h.store.finishVerificationCheck(
+      verification!.id,
+      0,
+      'worker-a',
+      { status: 'passed', durationMs: 1 },
+      firstLeaseId,
+    )),
+    'previous owner cannot finish a check after takeover',
+  );
+  assert(
+    await h.store.finishVerificationCheck(
+      verification!.id,
+      0,
+      'worker-b',
+      { status: 'passed', durationMs: 1 },
+      takeover!.task.leaseId,
+    ),
+    'new owner can finish the check',
+  );
+  assert(
+    (await h.store.concludeVerification(
+      verification!.id,
+      'worker-a',
+      { passed: true, changedFiles: [] },
+      firstLeaseId,
+    )) === null,
+    'previous owner cannot conclude the verification',
+  );
+  assert(
+    (await h.store.concludeVerification(
+      verification!.id,
+      'worker-b',
+      { passed: true, changedFiles: [] },
+      takeover!.task.leaseId,
+    )) === 'completed',
+    'new owner concludes the verification',
+  );
+  h.orchestrator.shutdown();
+}
+
 async function testCompletionGuard(): Promise<void> {
   const h = makeHarness('memory');
   await h.storage.createSession(h.sessionId, 'verify');
@@ -563,6 +643,7 @@ async function main(): Promise<void> {
     await testCrashRecovery('sqlite');
     await testUnsafeRerun();
     await testStaleWorkerAndLease();
+    await testVerificationTakeoverLeaseId();
     await testCompletionGuard();
     await testCancelDuringVerification();
     await testSqliteMigration();

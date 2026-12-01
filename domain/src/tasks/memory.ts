@@ -177,6 +177,7 @@ export class MemoryTaskStore implements TaskStore {
     attempt: number,
     status: TaskTerminalStatus,
     result?: unknown,
+    leaseId?: number,
   ): Promise<boolean> {
     const current = this.tasks.get(taskId);
     if (!current ||
@@ -185,6 +186,7 @@ export class MemoryTaskStore implements TaskStore {
         current.leaseUntil === undefined ||
         current.leaseUntil <= Date.now() ||
         current.attempt !== attempt ||
+        !this.leaseMatches(current, leaseId) ||
         !canTransition(current.status, status)) {
       return false;
     }
@@ -208,6 +210,7 @@ export class MemoryTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     error?: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const current = this.tasks.get(taskId);
     const now = Date.now();
@@ -217,6 +220,7 @@ export class MemoryTaskStore implements TaskStore {
         current.leaseUntil === undefined ||
         current.leaseUntil <= now ||
         current.attempt !== attempt ||
+        !this.leaseMatches(current, leaseId) ||
         !canTransition(current.status, 'blocked')) {
       return false;
     }
@@ -240,6 +244,7 @@ export class MemoryTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     error: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const current = this.tasks.get(taskId);
     if (!current ||
@@ -248,6 +253,7 @@ export class MemoryTaskStore implements TaskStore {
         current.leaseUntil === undefined ||
         current.leaseUntil <= Date.now() ||
         current.attempt !== attempt ||
+        !this.leaseMatches(current, leaseId) ||
         current.attempt >= current.maxAttempts ||
         !canTransition(current.status, 'queued')) {
       return false;
@@ -269,6 +275,7 @@ export class MemoryTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     reason = 'released',
+    leaseId?: number,
   ): Promise<boolean> {
     const current = this.tasks.get(taskId);
     if (!current ||
@@ -277,6 +284,7 @@ export class MemoryTaskStore implements TaskStore {
         current.leaseUntil === undefined ||
         current.leaseUntil <= Date.now() ||
         current.attempt !== attempt ||
+        !this.leaseMatches(current, leaseId) ||
         !canTransition(current.status, 'queued')) {
       return false;
     }
@@ -296,12 +304,14 @@ export class MemoryTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     result?: unknown,
+    leaseId?: number,
   ): Promise<boolean> {
     const current = this.tasks.get(taskId);
     if (!current ||
         (current.status !== 'running' && current.status !== 'verifying') ||
         current.leaseOwner !== workerId ||
-        current.attempt !== attempt) {
+        current.attempt !== attempt ||
+        !this.leaseMatches(current, leaseId)) {
       return false;
     }
     return this.updateTaskStatus(taskId, 'cancelled', result);
@@ -348,22 +358,32 @@ export class MemoryTaskStore implements TaskStore {
       return null;
     }
 
-    // 每次重新领取都递增 attempt；后续写入需带回该值以隔离旧 worker。
+    // 每次重新领取都递增 attempt 与 leaseId；后续写入需带回相同值以隔离旧 worker。
     const claimed: TaskRecord = {
       ...current,
       status: 'running',
       attempt: current.attempt + 1,
+      leaseId: (current.leaseId ?? 0) + 1,
       leaseOwner: workerId,
       leaseUntil: now + this.leaseMs,
       startedAt: current.startedAt ?? now,
       updatedAt: now,
     };
     this.tasks.set(taskId, claimed);
-    await this.appendEvent(taskId, 'task-claimed', { workerId, attempt: claimed.attempt });
+    await this.appendEvent(taskId, 'task-claimed', {
+      workerId,
+      attempt: claimed.attempt,
+      leaseId: claimed.leaseId,
+    });
     return clone(claimed);
   }
 
-  async renewLease(taskId: string, workerId: string, attempt?: number): Promise<boolean> {
+  async renewLease(
+    taskId: string,
+    workerId: string,
+    attempt?: number,
+    leaseId?: number,
+  ): Promise<boolean> {
     const current = this.tasks.get(taskId);
     const now = Date.now();
     if (!current ||
@@ -371,21 +391,33 @@ export class MemoryTaskStore implements TaskStore {
         (current.status !== 'running' && current.status !== 'verifying') ||
         current.leaseUntil === undefined ||
         current.leaseUntil <= now ||
-        (attempt !== undefined && current.attempt !== attempt)) return false;
+        (attempt !== undefined && current.attempt !== attempt) ||
+        !this.leaseMatches(current, leaseId)) return false;
     current.leaseUntil = now + this.leaseMs;
     current.updatedAt = now;
     return true;
   }
 
-  async releaseLease(taskId: string, workerId: string, attempt?: number): Promise<boolean> {
+  async releaseLease(
+    taskId: string,
+    workerId: string,
+    attempt?: number,
+    leaseId?: number,
+  ): Promise<boolean> {
     const current = this.tasks.get(taskId);
     if (!current ||
         current.leaseOwner !== workerId ||
-        (attempt !== undefined && current.attempt !== attempt)) return false;
+        (attempt !== undefined && current.attempt !== attempt) ||
+        !this.leaseMatches(current, leaseId)) return false;
     current.leaseOwner = undefined;
     current.leaseUntil = undefined;
     current.updatedAt = Date.now();
     return true;
+  }
+
+  /** 可选的 leaseId 守卫：给了就必须与当前租约代次一致。 */
+  private leaseMatches(task: TaskRecord, leaseId?: number): boolean {
+    return leaseId === undefined || (task.leaseId ?? 0) === leaseId;
   }
 
   async recoverExpiredTasks(now = Date.now()): Promise<number> {
@@ -498,11 +530,12 @@ export class MemoryTaskStore implements TaskStore {
     taskId: string,
     checkpoint: TaskCheckpoint,
     event: { type: string; data: unknown },
-    guard?: { workerId?: string; attempt?: number },
+    guard?: { workerId?: string; attempt?: number; leaseId?: number },
   ): Promise<boolean> {
     // 内存实现同步校验并更新同一份记录，保持与 SQLite 的事务语义一致。
     const current = this.tasks.get(taskId);
     if (!current || checkpoint.taskId !== taskId) return false;
+    if (!this.leaseMatches(current, guard?.leaseId)) return false;
     if (
       guard?.attempt !== undefined &&
       (current.attempt !== guard.attempt ||
@@ -524,6 +557,7 @@ export class MemoryTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     checks: VerificationCheckSeed[],
+    leaseId?: number,
   ): Promise<TaskVerificationRecord | null> {
     if (checks.length === 0) return null;
     const now = Date.now();
@@ -534,7 +568,8 @@ export class MemoryTaskStore implements TaskStore {
       current.leaseOwner !== workerId ||
       current.attempt !== attempt ||
       current.leaseUntil === undefined ||
-      current.leaseUntil <= now
+      current.leaseUntil <= now ||
+      !this.leaseMatches(current, leaseId)
     ) {
       return null;
     }
@@ -609,7 +644,8 @@ export class MemoryTaskStore implements TaskStore {
         current.leaseUntil <= now);
     if (!current || !free) return null;
 
-    // 验证接管仅转移租约，不递增 attempt，避免重复执行 Agent 主流程。
+    // 验证接管仅转移租约，不递增 attempt，避免重复执行 Agent 主流程；
+    // 但 leaseId 必须递增，否则旧 worker 的写入仍会通过 fencing 校验。
     const verification = [...this.verifications.values()]
       .filter(record => record.taskId === taskId && record.attempt === current.attempt)
       .sort((a, b) => b.startedAt - a.startedAt)[0];
@@ -617,12 +653,14 @@ export class MemoryTaskStore implements TaskStore {
 
     current.leaseOwner = workerId;
     current.leaseUntil = now + this.leaseMs;
+    current.leaseId = (current.leaseId ?? 0) + 1;
     current.updatedAt = now;
     if (verification.status === 'interrupted') verification.status = 'running';
     await this.appendEvent(taskId, 'verification-claimed', {
       workerId,
       verificationId: verification.id,
       attempt: current.attempt,
+      leaseId: current.leaseId,
     });
     return { task: clone(current), verification: clone(verification) };
   }
@@ -631,10 +669,11 @@ export class MemoryTaskStore implements TaskStore {
     verificationId: string,
     index: number,
     workerId: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
     const record = this.verifications.get(verificationId);
-    if (!record || !this.canDriveVerification(record, workerId, now)) return false;
+    if (!record || !this.canDriveVerification(record, workerId, now, leaseId)) return false;
     const check = record.checks.find(candidate => candidate.index === index);
     if (!check || !['pending', 'running', 'interrupted'].includes(check.status)) return false;
     check.status = 'running';
@@ -652,10 +691,11 @@ export class MemoryTaskStore implements TaskStore {
     index: number,
     workerId: string,
     outcome: VerificationCheckOutcome,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
     const record = this.verifications.get(verificationId);
-    if (!record || !this.canDriveVerification(record, workerId, now)) return false;
+    if (!record || !this.canDriveVerification(record, workerId, now, leaseId)) return false;
     const check = record.checks.find(candidate => candidate.index === index);
     if (!check || check.status !== 'running') return false;
     check.status = outcome.status;
@@ -684,10 +724,11 @@ export class MemoryTaskStore implements TaskStore {
       result?: unknown;
       error?: string;
     },
+    leaseId?: number,
   ): Promise<'completed' | 'failed' | null> {
     const now = Date.now();
     const record = this.verifications.get(verificationId);
-    if (!record || !this.canDriveVerification(record, workerId, now)) return null;
+    if (!record || !this.canDriveVerification(record, workerId, now, leaseId)) return null;
     const task = this.tasks.get(record.taskId);
     if (!task || task.status !== 'verifying' || task.leaseOwner !== workerId) return null;
 
@@ -746,6 +787,7 @@ export class MemoryTaskStore implements TaskStore {
     record: TaskVerificationRecord,
     workerId: string,
     now: number,
+    leaseId?: number,
   ): boolean {
     const task = this.tasks.get(record.taskId);
     return Boolean(
@@ -755,7 +797,8 @@ export class MemoryTaskStore implements TaskStore {
       task.attempt === record.attempt &&
       task.leaseOwner === workerId &&
       task.leaseUntil !== undefined &&
-      task.leaseUntil > now,
+      task.leaseUntil > now &&
+      this.leaseMatches(task, leaseId),
     );
   }
 
@@ -764,11 +807,13 @@ export class MemoryTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     reason: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
     const task = this.tasks.get(taskId);
     if (!task || task.status !== 'running') return false;
     if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (!this.leaseMatches(task, leaseId)) return false;
     if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
     task.status = 'waiting_process';
     task.leaseOwner = undefined;
@@ -801,6 +846,7 @@ export class MemoryTaskStore implements TaskStore {
     task.status = 'running';
     task.leaseOwner = workerId;
     task.leaseUntil = now + this.leaseMs;
+    task.leaseId = (task.leaseId ?? 0) + 1;
     task.updatedAt = now;
     for (const record of records) {
       const stored = this.processes.get(record.id);
@@ -972,11 +1018,13 @@ export class MemoryTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     reason: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
     const task = this.tasks.get(taskId);
     if (!task || task.status !== 'running') return false;
     if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (!this.leaseMatches(task, leaseId)) return false;
     if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
     task.status = 'waiting_user';
     task.leaseOwner = undefined;
@@ -1002,6 +1050,7 @@ export class MemoryTaskStore implements TaskStore {
     task.status = 'running';
     task.leaseOwner = workerId;
     task.leaseUntil = now + this.leaseMs;
+    task.leaseId = (task.leaseId ?? 0) + 1;
     task.updatedAt = now;
     await this.appendEvent(taskId, 'status-changed', {
       from: 'waiting_user',
@@ -1019,11 +1068,13 @@ export class MemoryTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     childIds: string[],
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
     const task = this.tasks.get(taskId);
     if (!task || task.status !== 'running') return false;
     if (task.leaseOwner !== workerId || task.attempt !== attempt) return false;
+    if (!this.leaseMatches(task, leaseId)) return false;
     if (task.leaseUntil === undefined || task.leaseUntil <= now) return false;
     task.status = 'waiting_child';
     task.leaseOwner = undefined;
@@ -1051,6 +1102,7 @@ export class MemoryTaskStore implements TaskStore {
     task.status = 'running';
     task.leaseOwner = workerId;
     task.leaseUntil = now + this.leaseMs;
+    task.leaseId = (task.leaseId ?? 0) + 1;
     task.updatedAt = now;
     await this.appendEvent(taskId, 'status-changed', {
       from: 'waiting_child',

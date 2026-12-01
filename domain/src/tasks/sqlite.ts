@@ -66,6 +66,7 @@ export class SQLiteTaskStore implements TaskStore {
         depth INTEGER,
         lease_owner TEXT,
         lease_until INTEGER,
+        lease_id INTEGER NOT NULL DEFAULT 0,
         checkpoint_id TEXT,
         result_summary TEXT,
         result_ref TEXT,
@@ -235,6 +236,8 @@ export class SQLiteTaskStore implements TaskStore {
     this.ensureColumn('delegation_json', 'TEXT');
     this.ensureColumn('depth', 'INTEGER');
     this.ensureColumn('verification_json', 'TEXT');
+    // 旧库补列：已有任务从 lease_id=0 开始，下一次领取自然递增。
+    this.ensureColumn('lease_id', 'INTEGER NOT NULL DEFAULT 0');
   }
 
   private ensureColumn(column: string, definition: string): void {
@@ -248,10 +251,10 @@ export class SQLiteTaskStore implements TaskStore {
     this.db.prepare(`
       INSERT INTO tasks (
         id, parent_id, root_id, session_id, prompt, status,
-        attempt, max_attempts, delegation_json, depth, lease_owner, lease_until,
+        attempt, max_attempts, delegation_json, depth, lease_owner, lease_until, lease_id,
         checkpoint_id, verification_json, result_summary, result_ref, result_json,
         error, created_at, started_at, finished_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       task.id,
       task.parentId ?? null,
@@ -265,6 +268,7 @@ export class SQLiteTaskStore implements TaskStore {
       task.depth ?? null,
       task.leaseOwner ?? null,
       task.leaseUntil ?? null,
+      task.leaseId ?? 0,
       task.checkpointId ?? null,
       task.verification === undefined ? null : encode(task.verification),
       task.resultSummary ?? null,
@@ -344,6 +348,7 @@ export class SQLiteTaskStore implements TaskStore {
     if ('depth' in patch) add('depth', patch.depth ?? null);
     if ('leaseOwner' in patch) add('lease_owner', patch.leaseOwner ?? null);
     if ('leaseUntil' in patch) add('lease_until', patch.leaseUntil ?? null);
+    if ('leaseId' in patch) add('lease_id', patch.leaseId ?? 0);
     if ('checkpointId' in patch) add('checkpoint_id', patch.checkpointId ?? null);
     if ('verification' in patch) {
       add('verification_json', patch.verification === undefined ? null : encode(patch.verification));
@@ -399,8 +404,9 @@ export class SQLiteTaskStore implements TaskStore {
     attempt: number,
     status: TaskTerminalStatus,
     result?: unknown,
+    leaseId?: number,
   ): Promise<boolean> {
-    return this.updateAttemptStatus(taskId, workerId, attempt, status, result);
+    return this.updateAttemptStatus(taskId, workerId, attempt, status, result, ['running'], leaseId);
   }
 
   async blockAttempt(
@@ -408,8 +414,10 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     error?: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
+    const lease = this.leaseGuard(leaseId);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const changed = this.db.prepare(`
@@ -424,7 +432,8 @@ export class SQLiteTaskStore implements TaskStore {
           AND lease_owner = ?
           AND attempt = ?
           AND lease_until > ?
-      `).run(error ?? null, now, taskId, workerId, attempt, now) as any;
+          ${lease.clause}
+      `).run(error ?? null, now, taskId, workerId, attempt, now, ...lease.params) as any;
       if (Number(changed?.changes ?? 0) !== 1) {
         this.db.exec('ROLLBACK');
         return false;
@@ -446,8 +455,10 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     error: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
+    const lease = this.leaseGuard(leaseId);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = this.db.prepare(`
@@ -463,7 +474,8 @@ export class SQLiteTaskStore implements TaskStore {
           AND attempt = ?
           AND lease_until > ?
           AND attempt < max_attempts
-      `).run(error, now, taskId, workerId, attempt, now) as any;
+          ${lease.clause}
+      `).run(error, now, taskId, workerId, attempt, now, ...lease.params) as any;
       if (Number(result?.changes ?? 0) !== 1) {
         this.db.exec('ROLLBACK');
         return false;
@@ -482,9 +494,11 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     reason = 'released',
+    leaseId?: number,
   ): Promise<boolean> {
     if (!canTransition('running', 'queued')) return false;
     const now = Date.now();
+    const lease = this.leaseGuard(leaseId);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = this.db.prepare(`
@@ -498,7 +512,8 @@ export class SQLiteTaskStore implements TaskStore {
           AND lease_owner = ?
           AND attempt = ?
           AND lease_until > ?
-      `).run(now, taskId, workerId, attempt, now) as any;
+          ${lease.clause}
+      `).run(now, taskId, workerId, attempt, now, ...lease.params) as any;
       if (Number(result?.changes ?? 0) !== 1) {
         this.db.exec('ROLLBACK');
         return false;
@@ -517,8 +532,17 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     result?: unknown,
+    leaseId?: number,
   ): Promise<boolean> {
-    return this.updateAttemptStatus(taskId, workerId, attempt, 'cancelled', result, ['running', 'verifying']);
+    return this.updateAttemptStatus(
+      taskId,
+      workerId,
+      attempt,
+      'cancelled',
+      result,
+      ['running', 'verifying'],
+      leaseId,
+    );
   }
 
   private async updateAttemptStatus(
@@ -528,6 +552,7 @@ export class SQLiteTaskStore implements TaskStore {
     status: TaskTerminalStatus,
     result?: unknown,
     allowedFrom: TaskStatus[] = ['running'],
+    leaseId?: number,
   ): Promise<boolean> {
     if (!allowedFrom.some(from => canTransition(from, status))) return false;
 
@@ -579,6 +604,7 @@ export class SQLiteTaskStore implements TaskStore {
       }
 
       const fromClause = allowedFrom.map(() => '?').join(', ');
+      const lease = this.leaseGuard(leaseId);
       const changed = this.db.prepare(`
         UPDATE tasks
         SET ${columns.join(', ')}
@@ -587,7 +613,16 @@ export class SQLiteTaskStore implements TaskStore {
           AND lease_owner = ?
           AND attempt = ?
           AND lease_until > ?
-      `).run(...values, taskId, ...allowedFrom, workerId, attempt, now) as any;
+          ${lease.clause}
+      `).run(
+        ...values,
+        taskId,
+        ...allowedFrom,
+        workerId,
+        attempt,
+        now,
+        ...lease.params,
+      ) as any;
       if (Number(changed?.changes ?? 0) !== 1) {
         this.db.exec('ROLLBACK');
         return false;
@@ -602,6 +637,19 @@ export class SQLiteTaskStore implements TaskStore {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  /**
+   * 可选的 lease_id 守卫：调用方带 leaseId 时要求库里的租约代次完全一致。
+   * 不带参数时退化为 attempt + owner 校验，兼容尚未改造成租约对象的调用方。
+   */
+  private leaseGuard(
+    leaseId: number | undefined,
+    column = 'lease_id',
+  ): { clause: string; params: number[] } {
+    return leaseId === undefined
+      ? { clause: '', params: [] }
+      : { clause: `AND ${column} = ?`, params: [leaseId] };
   }
 
   async updateTaskStatus(taskId: string, status: TaskStatus, result?: unknown): Promise<boolean> {
@@ -698,6 +746,7 @@ export class SQLiteTaskStore implements TaskStore {
         UPDATE tasks
         SET status = 'running',
             attempt = attempt + 1,
+            lease_id = lease_id + 1,
             lease_owner = ?,
             lease_until = ?,
             started_at = COALESCE(started_at, ?),
@@ -711,7 +760,7 @@ export class SQLiteTaskStore implements TaskStore {
       this.db.prepare(`
         INSERT INTO task_events (task_id, type, data, created_at)
         VALUES (?, 'task-claimed', ?, ?)
-      `).run(taskId, encode({ workerId, attempt: row.attempt + 1 }), now);
+      `).run(taskId, encode({ workerId, attempt: row.attempt + 1, leaseId: (row.lease_id ?? 0) + 1 }), now);
       this.db.exec('COMMIT');
       return this.getTask(taskId);
     } catch (error) {
@@ -720,30 +769,44 @@ export class SQLiteTaskStore implements TaskStore {
     }
   }
 
-  async renewLease(taskId: string, workerId: string, attempt?: number): Promise<boolean> {
+  async renewLease(
+    taskId: string,
+    workerId: string,
+    attempt?: number,
+    leaseId?: number,
+  ): Promise<boolean> {
     const now = Date.now();
     const attemptClause = attempt === undefined ? '' : 'AND attempt = ?';
+    const lease = this.leaseGuard(leaseId);
     const params: unknown[] = [now + this.leaseMs, now, taskId, workerId];
     if (attempt !== undefined) params.push(attempt);
-    params.push(now);
+    params.push(now, ...lease.params);
     const result = this.db.prepare(`
       UPDATE tasks
       SET lease_until = ?, updated_at = ?
       WHERE id = ? AND lease_owner = ? AND status IN ('running', 'verifying')
         ${attemptClause}
         AND lease_until > ?
+        ${lease.clause}
     `).run(...params) as any;
     return Number(result?.changes ?? 0) === 1;
   }
 
-  async releaseLease(taskId: string, workerId: string, attempt?: number): Promise<boolean> {
+  async releaseLease(
+    taskId: string,
+    workerId: string,
+    attempt?: number,
+    leaseId?: number,
+  ): Promise<boolean> {
     const attemptClause = attempt === undefined ? '' : 'AND attempt = ?';
+    const lease = this.leaseGuard(leaseId);
     const params: unknown[] = [Date.now(), taskId, workerId];
     if (attempt !== undefined) params.push(attempt);
+    params.push(...lease.params);
     const result = this.db.prepare(`
       UPDATE tasks
       SET lease_owner = NULL, lease_until = NULL, updated_at = ?
-      WHERE id = ? AND lease_owner = ? ${attemptClause}
+      WHERE id = ? AND lease_owner = ? ${attemptClause} ${lease.clause}
     `).run(...params) as any;
     return Number(result?.changes ?? 0) === 1;
   }
@@ -757,8 +820,10 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     reason: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
+    const lease = this.leaseGuard(leaseId);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const changed = this.db.prepare(`
@@ -772,7 +837,8 @@ export class SQLiteTaskStore implements TaskStore {
           AND lease_owner = ?
           AND attempt = ?
           AND lease_until > ?
-      `).run(now, taskId, workerId, attempt, now) as any;
+          ${lease.clause}
+      `).run(now, taskId, workerId, attempt, now, ...lease.params) as any;
       if (Number(changed?.changes ?? 0) !== 1) {
         this.db.exec('ROLLBACK');
         return false;
@@ -825,7 +891,8 @@ export class SQLiteTaskStore implements TaskStore {
 
       const changed = this.db.prepare(`
         UPDATE tasks
-        SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+        SET status = 'running', lease_id = lease_id + 1,
+            lease_owner = ?, lease_until = ?, updated_at = ?
         WHERE id = ? AND status = 'waiting_process'
       `).run(workerId, leaseUntil, now, taskId) as any;
       if (Number(changed?.changes ?? 0) !== 1) {
@@ -1057,8 +1124,10 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     reason: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
+    const lease = this.leaseGuard(leaseId);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const changed = this.db.prepare(`
@@ -1072,7 +1141,8 @@ export class SQLiteTaskStore implements TaskStore {
           AND lease_owner = ?
           AND attempt = ?
           AND lease_until > ?
-      `).run(now, taskId, workerId, attempt, now) as any;
+          ${lease.clause}
+      `).run(now, taskId, workerId, attempt, now, ...lease.params) as any;
       if (Number(changed?.changes ?? 0) !== 1) {
         this.db.exec('ROLLBACK');
         return false;
@@ -1115,7 +1185,8 @@ export class SQLiteTaskStore implements TaskStore {
       }
       const changed = this.db.prepare(`
         UPDATE tasks
-        SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+        SET status = 'running', lease_id = lease_id + 1,
+            lease_owner = ?, lease_until = ?, updated_at = ?
         WHERE id = ? AND status = 'waiting_user'
       `).run(workerId, leaseUntil, now, taskId) as any;
       if (Number(changed?.changes ?? 0) !== 1) {
@@ -1144,8 +1215,10 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     childIds: string[],
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
+    const lease = this.leaseGuard(leaseId);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const changed = this.db.prepare(`
@@ -1159,7 +1232,8 @@ export class SQLiteTaskStore implements TaskStore {
           AND lease_owner = ?
           AND attempt = ?
           AND lease_until > ?
-      `).run(now, taskId, workerId, attempt, now) as any;
+          ${lease.clause}
+      `).run(now, taskId, workerId, attempt, now, ...lease.params) as any;
       if (Number(changed?.changes ?? 0) !== 1) {
         this.db.exec('ROLLBACK');
         return false;
@@ -1202,7 +1276,8 @@ export class SQLiteTaskStore implements TaskStore {
       }
       const changed = this.db.prepare(`
         UPDATE tasks
-        SET status = 'running', lease_owner = ?, lease_until = ?, updated_at = ?
+        SET status = 'running', lease_id = lease_id + 1,
+            lease_owner = ?, lease_until = ?, updated_at = ?
         WHERE id = ? AND status = 'waiting_child'
       `).run(workerId, leaseUntil, now, taskId) as any;
       if (Number(changed?.changes ?? 0) !== 1) {
@@ -1679,7 +1754,7 @@ export class SQLiteTaskStore implements TaskStore {
     taskId: string,
     checkpoint: TaskCheckpoint,
     event: { type: string; data: unknown },
-    guard?: { workerId?: string; attempt?: number },
+    guard?: { workerId?: string; attempt?: number; leaseId?: number },
   ): Promise<boolean> {
     if (checkpoint.taskId !== taskId) return false;
     const now = Date.now();
@@ -1691,13 +1766,16 @@ export class SQLiteTaskStore implements TaskStore {
         this.db.exec('ROLLBACK');
         return false;
       }
+      const leaseMismatch =
+        guard?.leaseId !== undefined && (task.lease_id ?? 0) !== guard.leaseId;
       if (
-        guard?.attempt !== undefined &&
-        (task.attempt !== guard.attempt ||
-          task.status !== 'running' ||
-          (guard.workerId !== undefined && task.lease_owner !== guard.workerId) ||
-          task.lease_until === null ||
-          task.lease_until <= now)
+        leaseMismatch ||
+        (guard?.attempt !== undefined &&
+          (task.attempt !== guard.attempt ||
+            task.status !== 'running' ||
+            (guard.workerId !== undefined && task.lease_owner !== guard.workerId) ||
+            task.lease_until === null ||
+            task.lease_until <= now))
       ) {
         this.db.exec('ROLLBACK');
         return false;
@@ -1740,6 +1818,7 @@ export class SQLiteTaskStore implements TaskStore {
     workerId: string,
     attempt: number,
     checks: VerificationCheckSeed[],
+    leaseId?: number,
   ): Promise<TaskVerificationRecord | null> {
     if (checks.length === 0) return null;
     const now = Date.now();
@@ -1752,7 +1831,8 @@ export class SQLiteTaskStore implements TaskStore {
         task.lease_owner !== workerId ||
         task.attempt !== attempt ||
         task.lease_until === null ||
-        task.lease_until <= now
+        task.lease_until <= now ||
+        (leaseId !== undefined && (task.lease_id ?? 0) !== leaseId)
       ) {
         this.db.exec('ROLLBACK');
         return null;
@@ -1852,7 +1932,8 @@ export class SQLiteTaskStore implements TaskStore {
       const leaseUntil = now + this.leaseMs;
       const updated = this.db.prepare(`
         UPDATE tasks
-        SET lease_owner = ?, lease_until = ?, updated_at = ?
+        SET lease_id = lease_id + 1,
+            lease_owner = ?, lease_until = ?, updated_at = ?
         WHERE id = ? AND status = 'verifying'
           AND (lease_owner IS NULL OR lease_until IS NULL OR lease_until <= ?)
       `).run(workerId, leaseUntil, now, taskId, now) as any;
@@ -1885,12 +1966,13 @@ export class SQLiteTaskStore implements TaskStore {
     verificationId: string,
     index: number,
     workerId: string,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.verificationGuardRow(verificationId);
-      if (!this.canDriveVerification(row, workerId, now)) {
+      if (!this.canDriveVerification(row, workerId, now, leaseId)) {
         this.db.exec('ROLLBACK');
         return false;
       }
@@ -1921,12 +2003,13 @@ export class SQLiteTaskStore implements TaskStore {
     index: number,
     workerId: string,
     outcome: VerificationCheckOutcome,
+    leaseId?: number,
   ): Promise<boolean> {
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.verificationGuardRow(verificationId);
-      if (!this.canDriveVerification(row, workerId, now)) {
+      if (!this.canDriveVerification(row, workerId, now, leaseId)) {
         this.db.exec('ROLLBACK');
         return false;
       }
@@ -1974,6 +2057,7 @@ export class SQLiteTaskStore implements TaskStore {
       result?: unknown;
       error?: string;
     },
+    leaseId?: number,
   ): Promise<'completed' | 'failed' | null> {
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
@@ -1986,7 +2070,8 @@ export class SQLiteTaskStore implements TaskStore {
         row.attempt !== row.v_attempt ||
         row.lease_owner !== workerId ||
         row.lease_until === null ||
-        row.lease_until <= now
+        row.lease_until <= now ||
+        (leaseId !== undefined && (row.lease_id ?? 0) !== leaseId)
       ) {
         this.db.exec('ROLLBACK');
         return null;
@@ -2075,14 +2160,20 @@ export class SQLiteTaskStore implements TaskStore {
   private verificationGuardRow(verificationId: string): any | undefined {
     return this.db.prepare(`
       SELECT v.id, v.task_id, v.attempt AS v_attempt, v.status AS v_status,
-             t.attempt, t.status AS task_status, t.lease_owner, t.lease_until
+             t.attempt, t.status AS task_status, t.lease_owner, t.lease_until,
+             t.lease_id
       FROM task_verifications v
       JOIN tasks t ON t.id = v.task_id
       WHERE v.id = ?
     `).get(verificationId) as any | undefined;
   }
 
-  private canDriveVerification(row: any | undefined, workerId: string, now: number): boolean {
+  private canDriveVerification(
+    row: any | undefined,
+    workerId: string,
+    now: number,
+    leaseId?: number,
+  ): boolean {
     return Boolean(
       row &&
       row.task_status === 'verifying' &&
@@ -2090,7 +2181,8 @@ export class SQLiteTaskStore implements TaskStore {
       row.attempt === row.v_attempt &&
       row.lease_owner === workerId &&
       row.lease_until !== null &&
-      row.lease_until > now,
+      row.lease_until > now &&
+      (leaseId === undefined || (row.lease_id ?? 0) === leaseId),
     );
   }
 
@@ -2317,6 +2409,7 @@ export class SQLiteTaskStore implements TaskStore {
       depth: row.depth ?? undefined,
       leaseOwner: row.lease_owner ?? undefined,
       leaseUntil: row.lease_until ?? undefined,
+      leaseId: row.lease_id ?? 0,
       checkpointId: row.checkpoint_id ?? undefined,
       verification: row.verification_json ? JSON.parse(row.verification_json) : undefined,
       resultSummary: row.result_summary ?? undefined,

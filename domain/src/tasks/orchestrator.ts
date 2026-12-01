@@ -119,8 +119,8 @@ export class TaskOrchestrator extends EventEmitter {
   private readonly active = new Map<string, Promise<string>>();
   /** 当前正在执行任务的 Agent 实例，cancel 时通过它中断工具/模型调用。 */
   private readonly activeAgents = new Map<string, PlainAgent>();
-  /** 本地缓存 taskId -> attempt，用于区分当前执行批次并防止旧批次清理新批次状态。 */
-  private readonly activeAttempts = new Map<string, number>();
+  /** 本地缓存 taskId -> 当前租约（attempt + leaseId），用于区分执行批次并防止旧批次清理新批次状态。 */
+  private readonly activeLeases = new Map<string, { attempt: number; leaseId: number }>();
   /** 正在运行验证的取消控制器；租约丢失或 cancel 时会 abort 检查命令。 */
   private readonly activeVerifications = new Map<string, AbortController>();
   /** taskId -> 续租 interval；执行结束、失败或 shutdown 时必须清理。 */
@@ -230,7 +230,10 @@ export class TaskOrchestrator extends EventEmitter {
         const latest = await this.config.taskStore.getTask(taskId);
         return latest ? this.resultText(latest) : '';
       }
-      const execution = this.execute(taskId, undefined, true, woken.attempt);
+      const execution = this.execute(taskId, undefined, true, {
+        attempt: woken.attempt,
+        leaseId: woken.leaseId,
+      });
       this.active.set(taskId, execution);
       const clearActive = () => {
         if (this.active.get(taskId) === execution) this.active.delete(taskId);
@@ -248,7 +251,10 @@ export class TaskOrchestrator extends EventEmitter {
         const latest = await this.config.taskStore.getTask(taskId);
         return latest ? this.resultText(latest) : '';
       }
-      const execution = this.execute(taskId, undefined, true, woken.attempt);
+      const execution = this.execute(taskId, undefined, true, {
+        attempt: woken.attempt,
+        leaseId: woken.leaseId,
+      });
       this.active.set(taskId, execution);
       const clearActive = () => {
         if (this.active.get(taskId) === execution) this.active.delete(taskId);
@@ -400,20 +406,21 @@ export class TaskOrchestrator extends EventEmitter {
     const task = await this.config.taskStore.getTask(taskId);
     if (!task || TERMINAL.has(task.status)) return false;
 
-    // 先中断进程内的执行者，再用 TaskStore 做带 attempt/owner 校验的持久化取消。
+    // 先中断进程内的执行者，再用 TaskStore 做带 attempt/lease 校验的持久化取消。
     const agent = this.activeAgents.get(taskId);
     agent?.stop(taskId);
     this.activeVerifications.get(taskId)?.abort();
-    const attempt = this.activeAttempts.get(taskId);
-    const changed = attempt === undefined
+    const activeLease = this.activeLeases.get(taskId);
+    const changed = activeLease === undefined
       ? await this.config.taskStore.updateTaskStatus(taskId, 'cancelled', {
         error: 'Task cancelled',
       })
       : await this.config.taskStore.cancelAttempt(
         taskId,
         this.workerId,
-        attempt,
+        activeLease.attempt,
         { error: 'Task cancelled' },
+        activeLease.leaseId,
       );
     if (changed) {
       await this.appendTaskEvent(taskId, 'task-cancelled', { workerId: this.workerId });
@@ -444,12 +451,12 @@ export class TaskOrchestrator extends EventEmitter {
    * P2-C：执行一个已经由本 worker 领取的租约（WorkerPool 专用）。
    *
    * 不能再走 run()/resume()：那条路径会重新 claim，把同一次执行算成新的 attempt。
-   * attempt 必须与租约一致，execute 的 fencing 校验才有意义。
+   * attempt 与 leaseId 必须与租约一致，execute 的 fencing 校验才有意义。
    */
-  async runLeased(taskId: string, attempt: number): Promise<string> {
+  async runLeased(taskId: string, attempt: number, leaseId?: number): Promise<string> {
     const current = this.active.get(taskId);
     if (current) return current;
-    const execution = this.execute(taskId, undefined, true, attempt);
+    const execution = this.execute(taskId, undefined, true, { attempt, leaseId });
     this.active.set(taskId, execution);
     const clearActive = () => {
       if (this.active.get(taskId) === execution) this.active.delete(taskId);
@@ -490,7 +497,9 @@ export class TaskOrchestrator extends EventEmitter {
     const attempt = task.attempt;
     const controller = new AbortController();
     this.activeVerifications.set(taskId, controller);
-    this.startRenewal(taskId, attempt, () => controller.abort());
+    // 接管后的 leaseId 由 claimVerification 生成，此刻还不知道；
+    // 续租只用于保活，真正的 fencing 校验在 flow 的 keepAlive 与各检查写入中。
+    this.startRenewal(taskId, attempt, undefined, () => controller.abort());
     try {
       const outcome = await resumeVerificationFlow(
         this.verificationDeps(taskId, attempt, controller.signal),
@@ -525,7 +534,8 @@ export class TaskOrchestrator extends EventEmitter {
         : workspaceRoot ?? process.cwd(),
       logRoot: this.config.verificationLogRoot ?? join(homedir(), '.plain-agent', 'tasks'),
       notify: (type, data) => this.emit('task-event', { taskId, type, data }),
-      keepAlive: () => this.config.taskStore.renewLease(taskId, this.workerId, attempt),
+      keepAlive: (leaseId?: number) =>
+        this.config.taskStore.renewLease(taskId, this.workerId, attempt, leaseId),
       signal: signal ?? this.activeVerifications.get(taskId)?.signal ?? new AbortController().signal,
     };
   }
@@ -534,7 +544,11 @@ export class TaskOrchestrator extends EventEmitter {
    * turn 结束时若还有 open 进程，把任务停到 waiting_process：
    * 释放租约（不占着 lease 空转），保留 attempt 与 checkpoint。
    */
-  private async parkIfWaitingProcesses(taskId: string, attempt: number): Promise<boolean> {
+  private async parkIfWaitingProcesses(
+    taskId: string,
+    attempt: number,
+    leaseId?: number,
+  ): Promise<boolean> {
     const open = await this.config.taskStore.listOpenProcesses(taskId);
     if (open.length === 0) return false;
     const parked = await this.config.taskStore.parkAttempt(
@@ -542,6 +556,7 @@ export class TaskOrchestrator extends EventEmitter {
       this.workerId,
       attempt,
       'waiting-for-background-process',
+      leaseId,
     );
     if (!parked) return false;
     await this.appendTaskEvent(taskId, 'process-observed', {
@@ -598,7 +613,11 @@ export class TaskOrchestrator extends EventEmitter {
       if (!wake) return 'waiting';
       await this.injectProcessResults(wake.task, wake.records);
       try {
-        await this.execute(taskId, undefined, true, wake.task.attempt);
+        // 唤醒时已接管租约（leaseId 递增），沿用唤醒结果里的租约继续执行。
+        await this.execute(taskId, undefined, true, {
+          attempt: wake.task.attempt,
+          leaseId: wake.task.leaseId,
+        });
       } catch (error) {
         this.emit('task-error', { taskId, error });
       }
@@ -707,7 +726,7 @@ export class TaskOrchestrator extends EventEmitter {
     taskId: string,
     preferredAgent: PlainAgent | undefined,
     recovering: boolean,
-    adoptedAttempt?: number,
+    adoptedLease?: { attempt: number; leaseId?: number },
   ): Promise<string> {
     // 当前 attempt 使用的 Agent；遇到可重试错误时会置空，避免继续使用失败的实例。
     let agent = preferredAgent;
@@ -720,21 +739,22 @@ export class TaskOrchestrator extends EventEmitter {
       if (task.status === 'cancelled') throw abortError(`Task ${taskId} was cancelled`);
       if (TERMINAL.has(task.status)) return this.resultText(task);
 
-      // claimed 是本轮 attempt 的权威快照，后续写入都用它携带的 attempt 做 fencing 校验。
+      // claimed 是本轮 attempt 的权威快照，后续写入都用它携带的 attempt/leaseId 做 fencing 校验。
       let claimed: TaskRecord | null;
-      if (adoptedAttempt !== undefined) {
+      if (adoptedLease !== undefined) {
         // 唤醒路径（waiting_process -> running）已经接管了租约，
         // 不能再走 claimTask：那会把同一次执行算成新的 attempt。
         const adopted = await this.config.taskStore.getTask(taskId);
         claimed = adopted &&
           adopted.status === 'running' &&
           adopted.leaseOwner === this.workerId &&
-          adopted.attempt === adoptedAttempt &&
+          adopted.attempt === adoptedLease.attempt &&
+          (adoptedLease.leaseId === undefined || (adopted.leaseId ?? 0) === adoptedLease.leaseId) &&
           adopted.leaseUntil !== undefined &&
           adopted.leaseUntil > Date.now()
           ? adopted
           : null;
-        adoptedAttempt = undefined;
+        adoptedLease = undefined;
       } else {
         claimed = await this.config.taskStore.claimTask(taskId, this.workerId);
       }
@@ -765,7 +785,7 @@ export class TaskOrchestrator extends EventEmitter {
         };
         runningAgent.on('event', onAgentEvent);
         this.activeAgents.set(taskId, runningAgent);
-        this.activeAttempts.set(taskId, claimed.attempt);
+        this.activeLeases.set(taskId, { attempt: claimed.attempt, leaseId: claimed.leaseId ?? 0 });
         // 续租失败可能多次回调；只向 Agent 发送一次 stop，避免重复终止流程。
         let leaseLost = false;
         const onLeaseLost = () => {
@@ -773,18 +793,21 @@ export class TaskOrchestrator extends EventEmitter {
           leaseLost = true;
           runningAgent?.stop(taskId);
         };
-        this.startRenewal(taskId, claimed.attempt, onLeaseLost);
+        this.startRenewal(taskId, claimed.attempt, claimed.leaseId, onLeaseLost);
         await this.appendTaskEvent(taskId, 'task-started', {
           workerId: this.workerId,
           attempt: claimed.attempt,
+          leaseId: claimed.leaseId ?? 0,
         });
       } catch (error) {
         this.stopRenewal(taskId);
         if (runningAgent && onAgentEvent) runningAgent.off('event', onAgentEvent);
         if (this.activeAgents.get(taskId) === runningAgent) this.activeAgents.delete(taskId);
-        if (this.activeAttempts.get(taskId) === claimed.attempt) this.activeAttempts.delete(taskId);
+        if (this.activeLeases.get(taskId)?.attempt === claimed.attempt) {
+          this.activeLeases.delete(taskId);
+        }
         const message = error instanceof Error ? error.message : String(error);
-        if (await this.requeueAfterFailure(taskId, claimed.attempt, message)) {
+        if (await this.requeueAfterFailure(taskId, claimed.attempt, message, claimed.leaseId)) {
           agent = undefined;
           shouldPrepare = true;
           continue;
@@ -844,6 +867,7 @@ export class TaskOrchestrator extends EventEmitter {
               taskId,
               this.workerId,
               claimed.attempt,
+              claimed.leaseId,
             );
             if (!renewed) {
               throw leaseLostError(taskId, claimed.attempt);
@@ -859,6 +883,7 @@ export class TaskOrchestrator extends EventEmitter {
               this.workerId,
               claimed.attempt,
               childIds,
+              claimed.leaseId,
             );
             if (!parked) throw leaseLostError(taskId, claimed.attempt);
             await this.appendTaskEvent(taskId, 'task-waiting-child', {
@@ -877,6 +902,7 @@ export class TaskOrchestrator extends EventEmitter {
               this.workerId,
               claimed.attempt,
               reason,
+              claimed.leaseId,
             );
             if (!parked) throw leaseLostError(taskId, claimed.attempt);
             await this.appendTaskEvent(taskId, 'task-waiting-user', {
@@ -895,10 +921,16 @@ export class TaskOrchestrator extends EventEmitter {
               this.workerId,
               claimed.attempt,
               reason,
+              claimed.leaseId,
             );
             if (blocked) {
               await this.appendTaskEvent(taskId, 'task-blocked', { reason });
-              await this.config.taskStore.releaseLease(taskId, this.workerId, claimed.attempt);
+              await this.config.taskStore.releaseLease(
+                taskId,
+                this.workerId,
+                claimed.attempt,
+                claimed.leaseId,
+              );
               return reason;
             }
             throw leaseLostError(taskId, claimed.attempt);
@@ -911,12 +943,13 @@ export class TaskOrchestrator extends EventEmitter {
           // Compatibility path for lightweight agents and existing integrations.
           output = await runningAgent!.submit(claimed.prompt, claimed.id);
         }
-        if (this.activeAttempts.get(taskId) !== claimed.attempt) {
+        // 本地登记的租约仍指向本轮时才能继续收尾，避免上一轮租约去结算新一轮状态。
+        if (!this.holdsLease(taskId, claimed)) {
           throw leaseLostError(taskId, claimed.attempt);
         }
         // P3-B：turn 结束时若还有后台进程在跑，任务转入 waiting_process，
         // 释放租约等待进程观察唤醒，而不是把「模型说完了」直接当作完成。
-        if (await this.parkIfWaitingProcesses(taskId, claimed.attempt)) {
+        if (await this.parkIfWaitingProcesses(taskId, claimed.attempt, claimed.leaseId)) {
           this.emit('task-waiting', { taskId, reason: 'background-process' });
           return WAITING_PROCESS_TEXT;
         }
@@ -953,6 +986,7 @@ export class TaskOrchestrator extends EventEmitter {
               claimed.attempt,
               'failed',
               { error: verification.error, summary: verification.error },
+              claimed.leaseId,
             );
           }
           this.emit('task-failed', { taskId, error: verification.error });
@@ -965,13 +999,14 @@ export class TaskOrchestrator extends EventEmitter {
             claimed.attempt,
             'completed',
             result,
+            claimed.leaseId,
           );
           if (!completed) {
             const current = await this.config.taskStore.getTask(taskId);
             if (current?.status === 'cancelled') {
               throw abortError(`Task ${taskId} was cancelled`);
             }
-            if (!ownsAttempt(current, this.workerId, claimed.attempt)) {
+            if (!ownsLease(current, this.workerId, claimed.attempt, claimed.leaseId)) {
               throw leaseLostError(taskId, claimed.attempt);
             }
             throw new Error(`Task ${taskId} could not be completed from ${current?.status ?? 'missing'}`);
@@ -988,12 +1023,12 @@ export class TaskOrchestrator extends EventEmitter {
           throw abortError(`Task ${taskId} was cancelled`);
         }
         if (current && TERMINAL.has(current.status)) throw error;
-        if (!ownsAttempt(current, this.workerId, claimed.attempt)) {
+        if (!ownsLease(current, this.workerId, claimed.attempt, claimed.leaseId)) {
           throw leaseLostError(taskId, claimed.attempt);
         }
 
         const message = error instanceof Error ? error.message : String(error);
-        if (await this.requeueAfterFailure(taskId, claimed.attempt, message)) {
+        if (await this.requeueAfterFailure(taskId, claimed.attempt, message, claimed.leaseId)) {
           agent = undefined;
           shouldPrepare = true;
           continue;
@@ -1003,14 +1038,21 @@ export class TaskOrchestrator extends EventEmitter {
         this.stopRenewal(taskId);
         if (onAgentEvent) runningAgent!.off('event', onAgentEvent);
         if (this.activeAgents.get(taskId) === runningAgent) this.activeAgents.delete(taskId);
-        if (this.activeAttempts.get(taskId) === claimed.attempt) this.activeAttempts.delete(taskId);
+        if (this.activeLeases.get(taskId)?.attempt === claimed.attempt) {
+          this.activeLeases.delete(taskId);
+        }
       }
     }
   }
 
-  private async requeueAfterFailure(taskId: string, attempt: number, message: string): Promise<boolean> {
+  private async requeueAfterFailure(
+    taskId: string,
+    attempt: number,
+    message: string,
+    leaseId?: number,
+  ): Promise<boolean> {
     const current = await this.config.taskStore.getTask(taskId);
-    if (!ownsAttempt(current, this.workerId, attempt)) {
+    if (!ownsLease(current, this.workerId, attempt, leaseId)) {
       return false;
     }
     if (!current) return false;
@@ -1020,6 +1062,7 @@ export class TaskOrchestrator extends EventEmitter {
         this.workerId,
         attempt,
         message,
+        leaseId,
       );
       if (requeued) {
         await this.appendTaskEvent(taskId, 'task-retry', {
@@ -1030,10 +1073,14 @@ export class TaskOrchestrator extends EventEmitter {
       }
     }
 
-    const failed = await this.config.taskStore.finishAttempt(taskId, this.workerId, attempt, 'failed', {
-      error: message,
-      summary: message,
-    });
+    const failed = await this.config.taskStore.finishAttempt(
+      taskId,
+      this.workerId,
+      attempt,
+      'failed',
+      { error: message, summary: message },
+      leaseId,
+    );
     if (failed) {
       await this.appendTaskEvent(taskId, 'task-failed', { error: message });
       this.emit('task-failed', { taskId, error: message });
@@ -1041,10 +1088,18 @@ export class TaskOrchestrator extends EventEmitter {
     return false;
   }
 
-  private startRenewal(taskId: string, attempt: number, onLost: () => void): void {
+  /**
+   * 续租定时器。leaseId 未知时（验证接管尚未 claim）退化为 attempt + owner 校验。
+   */
+  private startRenewal(
+    taskId: string,
+    attempt: number,
+    leaseId: number | undefined,
+    onLost: () => void,
+  ): void {
     this.stopRenewal(taskId);
     const timer = setInterval(() => {
-      void this.config.taskStore.renewLease(taskId, this.workerId, attempt).then(renewed => {
+      void this.config.taskStore.renewLease(taskId, this.workerId, attempt, leaseId).then(renewed => {
         if (!renewed) {
           this.stopRenewal(taskId);
           onLost();
@@ -1058,6 +1113,16 @@ export class TaskOrchestrator extends EventEmitter {
     const maybeUnref = timer as ReturnType<typeof setInterval> & { unref?: () => void };
     maybeUnref.unref?.();
     this.renewTimers.set(taskId, timer);
+  }
+
+  /** 本地登记是否仍指向这次领取的租约（attempt + leaseId）。 */
+  private holdsLease(taskId: string, claimed: TaskRecord): boolean {
+    const active = this.activeLeases.get(taskId);
+    return Boolean(
+      active &&
+      active.attempt === claimed.attempt &&
+      active.leaseId === (claimed.leaseId ?? 0),
+    );
   }
 
   private stopRenewal(taskId: string): void {
@@ -1120,16 +1185,22 @@ function abortError(message: string): Error {
   return error;
 }
 
-function ownsAttempt(
+/**
+ * 存储层快照是否仍属于这次领取：status/owner/attempt 一致且租约未过期。
+ * 给了 leaseId 时额外要求代次一致（验证接管只换租约，不换 attempt）。
+ */
+function ownsLease(
   task: TaskRecord | null,
   workerId: string,
   attempt: number,
+  leaseId?: number,
 ): boolean {
   return Boolean(
     task &&
     task.status === 'running' &&
     task.leaseOwner === workerId &&
     task.attempt === attempt &&
+    (leaseId === undefined || (task.leaseId ?? 0) === leaseId) &&
     task.leaseUntil !== undefined &&
     task.leaseUntil > Date.now(),
   );

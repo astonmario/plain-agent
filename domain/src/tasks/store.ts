@@ -33,7 +33,13 @@ export interface ProcessWakeResult {
   records: TaskProcessRecord[];
 }
 
-/** TaskStore 将任务状态、事件、checkpoint 与验证记录作为同一持久化边界管理。 */
+/**
+ * TaskStore 将任务状态、事件、checkpoint 与验证记录作为同一持久化边界管理。
+ *
+ * 所有权写入方法接受可选的 `leaseId`（租约代次）：提供时必须与库里一致，
+ * 否则视为过期 worker 的写入而拒绝。验证接管与唤醒接管不递增 attempt，
+ * 只有 leaseId 能区分前后两次所有权。
+ */
 export interface TaskStore {
   createTask(task: TaskRecord): Promise<void>;
   saveTask(task: TaskRecord): Promise<void>;
@@ -63,6 +69,7 @@ export interface TaskStore {
     attempt: number,
     status: TaskTerminalStatus,
     result?: unknown,
+    leaseId?: number,
   ): Promise<boolean>;
   /** Block only the exact attempt that still owns the lease. */
   blockAttempt(
@@ -70,29 +77,54 @@ export interface TaskStore {
     workerId: string,
     attempt: number,
     error?: string,
+    leaseId?: number,
   ): Promise<boolean>;
   /** Requeue only the exact attempt that still owns the lease. */
-  retryAttempt(taskId: string, workerId: string, attempt: number, error: string): Promise<boolean>;
+  retryAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    error: string,
+    leaseId?: number,
+  ): Promise<boolean>;
   /**
    * running -> queued：worker 主动归还租约，不判定失败、不写 error。
    * 与 retryAttempt 的区别只在语义（记录 task-released 事件而不是复用失败原因）。
    */
-  releaseAttempt(taskId: string, workerId: string, attempt: number, reason?: string): Promise<boolean>;
+  releaseAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason?: string,
+    leaseId?: number,
+  ): Promise<boolean>;
   /** Cancel only the exact attempt that still owns the lease. */
-  cancelAttempt(taskId: string, workerId: string, attempt: number, result?: unknown): Promise<boolean>;
+  cancelAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    result?: unknown,
+    leaseId?: number,
+  ): Promise<boolean>;
 
-  /** 原子领取最早可运行任务，并为新 attempt 建立 worker 租约。 */
+  /** 原子领取最早可运行任务，并为新 attempt 建立 worker 租约（attempt 与 leaseId 同时递增）。 */
   claimNext(workerId: string): Promise<TaskRecord | null>;
   claimTask(taskId: string, workerId: string): Promise<TaskRecord | null>;
-  renewLease(taskId: string, workerId: string, attempt?: number): Promise<boolean>;
-  releaseLease(taskId: string, workerId: string, attempt?: number): Promise<boolean>;
+  renewLease(taskId: string, workerId: string, attempt?: number, leaseId?: number): Promise<boolean>;
+  releaseLease(taskId: string, workerId: string, attempt?: number, leaseId?: number): Promise<boolean>;
   /**
    * running -> waiting_process：释放租约但保留 attempt 与 checkpoint。
    * Guard: status='running' AND lease_owner AND attempt AND lease 未过期。
    */
-  parkAttempt(taskId: string, workerId: string, attempt: number, reason: string): Promise<boolean>;
+  parkAttempt(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason: string,
+    leaseId?: number,
+  ): Promise<boolean>;
   /**
-   * waiting_process -> running：唤醒时接管租约，attempt 不变。
+   * waiting_process -> running：唤醒时接管租约，attempt 不变但 leaseId 递增。
    * 只有在该任务已无 open 进程时才会成功；同时把已 settle 且未回注的进程记录
    * 标记为 consumed，保证结果只回注一次。
    */
@@ -101,9 +133,15 @@ export interface TaskStore {
    * running -> waiting_user：释放租约，保留 attempt 与 checkpoint，
    * 等用户对 pending approval 做出决定。
    */
-  parkForUser(taskId: string, workerId: string, attempt: number, reason: string): Promise<boolean>;
+  parkForUser(
+    taskId: string,
+    workerId: string,
+    attempt: number,
+    reason: string,
+    leaseId?: number,
+  ): Promise<boolean>;
   /**
-   * waiting_user -> running：用户已决策，接管租约继续同一次 attempt。
+   * waiting_user -> running：用户已决策，接管租约继续同一次 attempt（leaseId 递增）。
    * 还有 pending 审批时返回 null。
    */
   wakeFromUser(taskId: string, workerId: string): Promise<TaskRecord | null>;
@@ -115,8 +153,9 @@ export interface TaskStore {
     workerId: string,
     attempt: number,
     childIds: string[],
+    leaseId?: number,
   ): Promise<boolean>;
-  /** waiting_child -> running：子任务都结束后接管租约；还有 queued/running 子任务时返回 null。 */
+  /** waiting_child -> running：子任务都结束后接管租约（leaseId 递增）；还有 queued/running 子任务时返回 null。 */
   wakeFromChild(taskId: string, workerId: string): Promise<TaskRecord | null>;
   /** 回收过期租约；普通执行任务排队重试，验证任务保留 attempt 供原地续跑。 */
   recoverExpiredTasks(now?: number): Promise<number>;
@@ -137,7 +176,7 @@ export interface TaskStore {
     taskId: string,
     checkpoint: TaskCheckpoint,
     event: { type: string; data: unknown },
-    guard?: { workerId?: string; attempt?: number },
+    guard?: { workerId?: string; attempt?: number; leaseId?: number },
   ): Promise<boolean>;
 
   appendEvent(taskId: string, type: string, data: unknown): Promise<TaskEventRecord>;
@@ -153,12 +192,13 @@ export interface TaskStore {
     workerId: string,
     attempt: number,
     checks: VerificationCheckSeed[],
+    leaseId?: number,
   ): Promise<TaskVerificationRecord | null>;
   getVerification(verificationId: string): Promise<TaskVerificationRecord | null>;
   getLatestVerification(taskId: string, attempt?: number): Promise<TaskVerificationRecord | null>;
   listVerifications(taskId: string): Promise<TaskVerificationRecord[]>;
   /**
-   * 恢复路径：只接管租约，不改变 status/attempt。
+   * 恢复路径：只接管租约，不改变 status/attempt，但递增 leaseId。
    * Guard: status='verifying' AND (lease 为空或已过期)。
    */
   claimVerification(
@@ -169,12 +209,14 @@ export interface TaskStore {
     verificationId: string,
     index: number,
     workerId: string,
+    leaseId?: number,
   ): Promise<boolean>;
   finishVerificationCheck(
     verificationId: string,
     index: number,
     workerId: string,
     outcome: VerificationCheckOutcome,
+    leaseId?: number,
   ): Promise<boolean>;
   /**
    * verifying -> completed | failed（原子：证据 + 状态 + 事件 + 释放租约）。
@@ -190,6 +232,7 @@ export interface TaskStore {
       result?: unknown;
       error?: string;
     },
+    leaseId?: number,
   ): Promise<'completed' | 'failed' | null>;
 
   deleteTasksBySession(sessionId: string): Promise<void>;

@@ -276,8 +276,9 @@ export class DesktopClient implements AgentClient {
   async decideApproval(
     approvalId: string,
     status: 'allowed' | 'denied',
+    answer?: string[],
   ): Promise<TaskActionResult> {
-    return this.api.decideApproval(approvalId, status);
+    return this.api.decideApproval(approvalId, status, answer);
   }
 
   async cancelTask(taskId: string): Promise<boolean> {

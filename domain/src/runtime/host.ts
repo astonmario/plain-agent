@@ -357,14 +357,17 @@ export class RuntimeHost {
   /** 向指定会话派发一个事件：写入帧历史并通知订阅者与全局监听（适配器用于注入合成事件）。 */
   dispatch(sessionId: string, event: AgentEvent): void {
     const entry = this.entries.get(sessionId);
-    if (!entry) return;
-    const frame: StreamFrame = { seq: entry.frames.length, event };
-    entry.frames.push(frame);
-    for (const fn of entry.subscribers) {
-      try {
-        fn(frame);
-      } catch (error) {
-        console.error('[RuntimeHost] subscriber error:', error);
+    // 会话尚未初始化时不写帧历史、也没有会话订阅者，但仍要把事件送给全局监听，
+    // 否则适配器注入的合成事件（如任务恢复失败）会被静默丢弃。
+    if (entry) {
+      const frame: StreamFrame = { seq: entry.frames.length, event };
+      entry.frames.push(frame);
+      for (const fn of entry.subscribers) {
+        try {
+          fn(frame);
+        } catch (error) {
+          console.error('[RuntimeHost] subscriber error:', error);
+        }
       }
     }
     for (const fn of this.globalListeners) {

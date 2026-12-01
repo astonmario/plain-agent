@@ -2,7 +2,13 @@
  * 网络工具 - HTTP 请求
  */
 
-import type { Tool } from '../types.js';
+import type { Tool, ToolContext } from '../types.js';
+
+/** 网络策略拒绝：沙箱要求断网时直接返回，不发请求 */
+function networkDenied(ctx: ToolContext | undefined, target: string): string | null {
+  if (ctx?.sandbox?.network !== 'deny') return null;
+  return `[沙箱拒绝] 网络策略为 deny，未发起请求：${target}`;
+}
 
 export const httpGetTool: Tool = {
   name: 'http_get',
@@ -30,8 +36,11 @@ export const httpGetTool: Tool = {
     },
   },
 
-  handler: async (args) => {
+  handler: async (args, ctx?: ToolContext) => {
     const { url, headers = {} } = args as { url: string; headers?: Record<string, string> };
+
+    const denied = networkDenied(ctx, url);
+    if (denied) return denied;
 
     try {
       const response = await fetch(url, {

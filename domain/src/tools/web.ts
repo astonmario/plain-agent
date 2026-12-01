@@ -9,7 +9,7 @@
  * - 配置走环境变量：WEB_SEARCH_PROVIDER / TAVILY_API_KEY / BING_API_KEY
  */
 
-import type { Tool } from '../types';
+import type { Tool, ToolContext } from '../types';
 
 const TEXT_LIMIT = 50_000;
 const TIMEOUT_MS = 15_000;
@@ -80,9 +80,12 @@ export const webFetchTool: Tool = {
       },
     },
   },
-  handler: async (args: { url?: string; maxChars?: number }): Promise<string> => {
+  handler: async (args: { url?: string; maxChars?: number }, ctx?: ToolContext): Promise<string> => {
     const url = typeof args?.url === 'string' ? args.url.trim() : '';
     if (!url) return '[Error] url 不能为空';
+    if (ctx?.sandbox?.network === 'deny') {
+      return `[沙箱拒绝] 网络策略为 deny，未抓取：${url}`;
+    }
     let u: URL;
     try {
       u = new URL(url);
@@ -203,9 +206,12 @@ export const webSearchTool: Tool = {
       },
     },
   },
-  handler: async (args: { query?: string; maxResults?: number }): Promise<string> => {
+  handler: async (args: { query?: string; maxResults?: number }, ctx?: ToolContext): Promise<string> => {
     const query = typeof args?.query === 'string' ? args.query.trim() : '';
     if (!query) return '[Error] query 不能为空';
+    if (ctx?.sandbox?.network === 'deny') {
+      return `[沙箱拒绝] 网络策略为 deny，未搜索：${query}`;
+    }
     const max = Math.min(Math.max(typeof args?.maxResults === 'number' ? args.maxResults : 8, 1), 20);
     const provider = (process.env.WEB_SEARCH_PROVIDER || 'ddg').toLowerCase();
     try {

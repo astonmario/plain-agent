@@ -185,6 +185,10 @@ export interface ToolContext {
   workspaceRoot?: string;
   /** 路径守卫；存在时文件工具必须通过它校验读写边界 */
   pathGuard?: PathGuard;
+  /** 执行边界策略；存在时网络类工具按 network 策略拒绝 */
+  sandbox?: import('./executor/types').SandboxPolicy;
+  /** 命令执行器；bash 等工具通过它跑子进程（缺省时回退本地裸跑） */
+  executor?: import('./executor/types').Executor;
   /** 子 Agent 运行时（SubagentRuntime）；undefined = 子 Agent 不可用 */
   subagentRuntime?: any;
 }

@@ -113,6 +113,20 @@ export type { RuntimeHostOptions, RuntimeEvent, StreamFrame } from './runtime';
 export { PathGuard, PathViolationError } from './tools/path-guard';
 export type { PathPolicy } from './tools/path-guard';
 export {
+  LocalProcessExecutor,
+  SandboxViolationError,
+  buildSandboxEnv,
+  sandboxPolicyFor,
+} from './executor';
+export type {
+  ExecRequest,
+  ExecResult,
+  Executor,
+  SandboxLimits,
+  SandboxPermissionMode,
+  SandboxPolicy,
+} from './executor';
+export {
   MemoryTaskStore,
   SQLiteTaskStore,
   TaskOrchestrator,

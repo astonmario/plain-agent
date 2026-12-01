@@ -142,7 +142,9 @@ export const bashTool: Tool = {
       const jobs = (ctx as any).jobs as JobRegistry | undefined;
       if (!jobs) return 'Error: 后台任务不可用';
       try {
-        const { binary, cwd } = resolveShell(process.cwd(), (ctx as any).gitBashPath);
+        // cwd 取沙盒策略的工作区，而不是宿主进程 cwd
+        const jobCwd = ctx.sandbox?.workspaceRoot ?? ctx.workspaceRoot ?? process.cwd();
+        const { binary, cwd } = resolveShell(jobCwd, (ctx as any).gitBashPath);
         const tracker = (ctx as any).processTracker as JobProcessTracker | undefined;
         const track = tracker && ctx.taskId && ctx.toolCallId
           ? { taskId: ctx.taskId, callId: ctx.toolCallId, tracker }
@@ -154,7 +156,30 @@ export const bashTool: Tool = {
       }
     }
 
-    // 前台执行
+    // 前台执行：有执行器就走执行器（cwd/env/超时由 SandboxPolicy 约束）
+    if (ctx.executor) {
+      try {
+        const result = await ctx.executor.run({
+          command,
+          timeoutMs: args.timeout_ms,
+          signal: ctx.signal,
+          gitBashPath: (ctx as any).gitBashPath,
+        });
+        const raw = `${result.stdout}${result.stderr}`.trim();
+        const cap = capBashOutput(raw);
+        if (result.timedOut) {
+          return `[Timed out after ${resolveTimeoutMs(args.timeout_ms)}ms]\n${cap.text}`;
+        }
+        if (result.exitCode !== 0) {
+          return cap.text || `Error: exit code ${result.exitCode}`;
+        }
+        return cap.text;
+      } catch (err) {
+        return `Error: ${(err as Error).message}`;
+      }
+    }
+
+    // 兜底：没有执行器（旧嵌入方）时保持原有裸跑行为
     return new Promise<string>((resolve) => {
       let stdout = '';
       let stderr = '';

@@ -48,6 +48,7 @@ import type { TaskVerificationPolicy } from './tasks/verification';
 import type { AgentRuntime } from './runtime/types';
 import { stampEvent } from './runtime/event-meta';
 import { PathGuard } from './tools/path-guard';
+import { LocalProcessExecutor, sandboxPolicyFor } from './executor';
 import { listTouchedFiles, resetTouchedFiles } from './tools/file';
 import {
   discoverProjectChecks,
@@ -445,6 +446,9 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     const skills = discoverSkills(process.cwd());
     const workspaceRoot = this.currentWorkspaceRoot();
     const pathGuard = this.createPathGuard(workspaceRoot);
+    // P1：permissionMode -> SandboxPolicy，命令统一交给执行器
+    const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
+    const executor = new LocalProcessExecutor(sandbox);
     const ctx: ToolContext = {
       signal: abortController.signal, // 用于取消任务执行
       sessionId: this.sessionId,
@@ -462,6 +466,8 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       subagentRuntime: this.subagentRuntime, // 子 Agent 运行时（spawn_subagent 等工具用）
       workspaceRoot,
       pathGuard,
+      sandbox, // P1：执行边界（cwd / env / 网络）
+      executor, // P1：命令统一走执行器
       postEdit: this.config.postEdit,
     };
 
@@ -875,6 +881,8 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
     const skills = discoverSkills(process.cwd());
     const workspaceRoot = this.currentWorkspaceRoot();
     const pathGuard = this.createPathGuard(workspaceRoot);
+    const sandbox = sandboxPolicyFor(this.config.permissionMode, workspaceRoot);
+    const executor = new LocalProcessExecutor(sandbox);
     const ctx: ToolContext = {
       signal: abortController.signal,
       sessionId: this.sessionId,
@@ -891,6 +899,8 @@ export class PlainAgent extends EventEmitter implements AgentRuntime {
       subagentRuntime: this.subagentRuntime,
       workspaceRoot,
       pathGuard,
+      sandbox,
+      executor,
       postEdit: this.config.postEdit,
     };
     const taskStore = this.getTaskStore();

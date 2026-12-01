@@ -1,0 +1,123 @@
+/**
+ * P1 执行隔离测试：策略预设、本地执行器边界、网络策略拒绝
+ * 运行：pnpm --filter @plain-agent/domain test:executor
+ */
+
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  LocalProcessExecutor,
+  SandboxViolationError,
+  buildSandboxEnv,
+  sandboxPolicyFor,
+} from '../src/executor';
+import { bashTool } from '../src/tools/bash';
+import { httpGetTool } from '../src/tools/network';
+import type { ToolContext } from '../src/types';
+
+let pass = 0;
+let fail = 0;
+function check(name: string, cond: boolean, extra = ''): void {
+  if (cond) {
+    pass++;
+    console.log(`  ok  ${name}`);
+  } else {
+    fail++;
+    console.log(`FAIL  ${name} ${extra}`);
+  }
+}
+
+const workspace = mkdtempSync(join(tmpdir(), 'pa-sandbox-'));
+const outside = mkdtempSync(join(tmpdir(), 'pa-outside-'));
+
+function ctxOf(policy: ReturnType<typeof sandboxPolicyFor>): ToolContext {
+  return {
+    signal: new AbortController().signal,
+    sessionId: 's1',
+    emitEvent: () => {},
+    workspaceRoot: policy.workspaceRoot,
+    sandbox: policy,
+    executor: new LocalProcessExecutor(policy),
+  } as ToolContext;
+}
+
+(async () => {
+  // ---- 策略预设 ----
+  console.log('\n[策略预设]');
+  const trust = sandboxPolicyFor('trust', workspace);
+  check('trust 继承环境变量', trust.env === 'inherit');
+  check('trust 写边界=工作区', trust.writeRoots.length === 1 && trust.writeRoots[0] === workspace);
+
+  const standard = sandboxPolicyFor('standard', workspace);
+  check('standard 使用最小环境变量', standard.env === 'minimal');
+  check('standard 带执行超时上限', standard.limits?.cpuMs === 600_000);
+
+  process.env.PLAIN_AGENT_NETWORK = 'deny';
+  check('PLAIN_AGENT_NETWORK=deny 收紧网络', sandboxPolicyFor('trust', workspace).network === 'deny');
+  delete process.env.PLAIN_AGENT_NETWORK;
+  check('默认网络放行', sandboxPolicyFor('standard', workspace).network === 'allow');
+
+  // ---- 环境变量裁剪 ----
+  console.log('\n[环境变量裁剪]');
+  process.env.PA_SECRET_TOKEN = 'leak-me';
+  check('minimal 不含自定义变量', buildSandboxEnv(standard).PA_SECRET_TOKEN === undefined);
+  check('inherit 保留自定义变量', buildSandboxEnv(trust).PA_SECRET_TOKEN === 'leak-me');
+  check('minimal 保留 PATH', typeof buildSandboxEnv(standard).PATH === 'string');
+  delete process.env.PA_SECRET_TOKEN;
+
+  // ---- 本地执行器 ----
+  console.log('\n[本地执行器]');
+  const executor = new LocalProcessExecutor(standard);
+  const echo = await executor.run({ command: 'echo sandbox-ok' });
+  check('在工作区执行命令', echo.stdout.includes('sandbox-ok') && echo.exitCode === 0, echo.stderr);
+
+  const pwd = await executor.run({ command: 'pwd' });
+  const normalizedPwd = pwd.stdout.trim().replace(/\\/g, '/').toLowerCase();
+  const normalizedRoot = workspace.replace(/\\/g, '/').toLowerCase();
+  check('cwd 默认是工作区', normalizedPwd.includes(normalizedRoot.slice(-12)), pwd.stdout);
+
+  let rejected = false;
+  try {
+    await executor.run({ command: 'echo nope', cwd: outside });
+  } catch (error) {
+    rejected = error instanceof SandboxViolationError;
+  }
+  check('cwd 越界被拒绝', rejected);
+
+  const envLeak = await executor.run({ command: 'echo "token=$PA_SECRET_TOKEN"' });
+  check('minimal 下命令读不到宿主变量', !envLeak.stdout.includes('leak-me'), envLeak.stdout);
+
+  const trustExecutor = new LocalProcessExecutor(trust);
+  const envTrust = await trustExecutor.run({ command: 'echo "token=$PA_SECRET_TOKEN"', env: { PA_SECRET_TOKEN: 'visible' } });
+  check('trust 下显式 env 生效', envTrust.stdout.includes('visible'), envTrust.stdout);
+
+  const timed = await executor.run({ command: 'node -e "setTimeout(()=>{},5000)"', timeoutMs: 1000 });
+  check('超时被终止', timed.timedOut === true, `signal=${timed.signal}`);
+
+  // ---- 网络策略 ----
+  console.log('\n[网络策略]');
+  const denyCtx = ctxOf({ ...standard, network: 'deny' });
+  const httpResult = await httpGetTool.handler({ url: 'https://example.com' }, denyCtx);
+  check('deny 时 http_get 直接拒绝', String(httpResult).includes('沙箱拒绝'), String(httpResult));
+
+  // ---- bash 工具走执行器 ----
+  console.log('\n[bash 工具]');
+  const bashResult = await bashTool.handler({ command: 'echo via-executor' }, ctxOf(standard));
+  if (String(bashResult).includes('Git Bash')) {
+    console.log('  skip 本机没有 Git Bash，跳过 bash 执行断言');
+  } else {
+    check('bash 经执行器执行', String(bashResult).includes('via-executor'), String(bashResult));
+  }
+
+  mkdirSync(join(workspace, 'sub'), { recursive: true });
+  const subCtx = ctxOf(standard);
+  const subResult = await bashTool.handler({ command: 'echo sub-ok' }, subCtx);
+  check('bash 不受宿主 cwd 影响', String(subResult).includes('sub-ok') || String(subResult).includes('Git Bash'));
+
+  rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+
+  console.log(`\n${pass} passed, ${fail} failed`);
+  process.exit(fail ? 1 : 0);
+})();

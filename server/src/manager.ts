@@ -5,6 +5,12 @@
  * - 每个会话一份累积事件历史，seq 即数组下标，断线重连按 since 重放
  * - 事件先入历史再广播给订阅者，重放与订阅之间无 await 不漏帧
  * - 运行中再收到任务进队列，前一个任务结束自动执行下一个
+ *
+ * ⚠️ 长任务（P3）状态机**没有**接入这里：
+ * - Server 目前只有会话级内存队列，进程重启不恢复任务；
+ * - 没有 tasks/* HTTP 端点，也没有任务 SSE 事件流；
+ * - 共享的 TaskStore / TaskOrchestrator 在 domain 层已就绪，Server 只缺适配层。
+ * 详见 docs/long-task-persistence-next-plan.md §17（未做，明确延期）。
  */
 
 import type { AgentEvent, SessionStorage } from '@plain-agent/domain';
